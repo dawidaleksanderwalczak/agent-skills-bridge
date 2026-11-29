@@ -28,7 +28,6 @@ settings, hooks and Claude-only skills stay as they are.
   in a terminal, whichever shell that terminal runs (cmd, PowerShell, Git Bash, zsh and so on).
 - **Fits existing repositories.** It works next to an existing `.claude` folder with its own
   settings, hooks, ignore rules and Claude-only skills.
-- **No setup per person.** Nothing to install or remember, not even after a pull or update.
 - **No fragile mechanisms.** No symlinks (they need privileges on Windows and break in version
   control), and no generated files in version control.
 - **Safe.** It never overwrites or deletes someone's work, and a failure never blocks a session or an
