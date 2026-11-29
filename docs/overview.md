@@ -5,8 +5,7 @@
 Each repository may have one set of project-specific Agent Skills that every AI coding tool on
 every developer machine can use. The tool-neutral place for them is `.agents/skills/`.
 Codex, GitHub Copilot, Cursor, JetBrains Junie and OpenCode read that folder directly. **Claude Code
-does not.** It loads project skills only from `.claude/skills`. That was checked in the Claude Code
-2.1.330 program, and no release note up to 2.1.332 changes it. The feature request,
+does not.** It loads project skills only from `.claude/skills`. The feature request,
 [anthropics/claude-code#31005](https://github.com/anthropics/claude-code/issues/31005), is still
 open.
 
@@ -18,36 +17,11 @@ The **Agent Skills Bridge** closes the gap from inside Claude Code. Three hooks,
 - they keep those copies in sync while people work;
 - they stop Claude from editing a copy by mistake.
 
-Developers install nothing and run nothing. A POSIX shell script and a PowerShell twin cover Windows,
+A POSIX shell script and a PowerShell twin cover Windows,
 macOS and Linux, in git and in svn. The kit works next to an existing `.claude` folder: its own
 settings, hooks and Claude-only skills stay as they are.
 
-**Verification:**
-- The automated tests pass on these platforms:
-  - Windows 11: Git Bash, and Windows PowerShell 5.1.
-  - Ubuntu 24.04: dash, bash and zsh, each used as `sh`.
-  - Alpine: BusyBox.
-- The tests include git and svn repositories that already have a `.claude` folder.
-- The hooks were observed working in live Claude Code 2.1.330 sessions.
-- A check from `cmd.exe` confirmed that Claude Code never runs hooks in cmd, and that the kit works for
-  people who work in cmd.
-
----
-
-## 2. Problem and requirements
-
-### Which tool reads which folder (November 2026)
-
-| Tool | Reads `.agents/skills` | Reads `.claude/skills` |
-|---|---|---|
-| **Claude Code** (CLI, desktop, IDE) | **no** | yes: its only project location |
-| OpenAI Codex (CLI, IDE) | yes | no |
-| GitHub Copilot (CLI, VS Code, cloud agent) | yes | yes; for the same name, `.agents` wins |
-| Cursor (IDE, `cursor-agent`) | yes | yes; both copies are listed |
-| JetBrains Junie | yes | no |
-| OpenCode | yes | yes; 2.x prefers `.agents`, 1.x lists both with a warning |
-
-### Requirements
+## 2. Requirements
 
 - **One source of truth.** Skills live in the repository and are reviewed like code.
 - **Every environment.** Windows, macOS and Linux; git and svn; Claude Code in the desktop app and
@@ -62,8 +36,6 @@ settings, hooks and Claude-only skills stay as they are.
 - **Cheap.** It can run at every session start, including on Windows machines whose security software
   makes every process start slow.
 - **Removable.** Easy to take out once Claude Code reads `.agents/skills` itself.
-
----
 
 ## 3. Solution at a glance
 
@@ -88,8 +60,6 @@ flowchart LR
   its own `.gitignore` (`*`), so git ignores it whatever else is in `.claude/skills`.
 - **Trigger.** Claude Code's own hooks. There are no git hooks, build steps or installers. The copies
   exist only on machines where Claude Code runs.
-
----
 
 ## 4. How it works
 
@@ -207,7 +177,7 @@ set \' ; test -r "$CLAUDE_PROJECT_DIR/.claude/hooks/agent-skills-bridge.sh" || e
   and MultiEdit the guard starts on each call and exits at once, without starting a program of its
   own.
 
----
+
 
 ## 5. Support matrix
 
@@ -236,8 +206,6 @@ set \' ; test -r "$CLAUDE_PROJECT_DIR/.claude/hooks/agent-skills-bridge.sh" || e
 
 For the tools that list skills twice, switches exist. In the Cursor IDE, turn off the third-party
 skills setting. In OpenCode 1.x, set `OPENCODE_DISABLE_CLAUDE_CODE_SKILLS=1`.
-
----
 
 ## 6. Adoption
 
@@ -359,7 +327,6 @@ terminal CLI. It takes about ten minutes and assumes no knowledge of the kit. A 
 Each step gives the exact commands for Windows and for macOS, Linux and Git Bash, and says what you
 should see. A closing table names the likely cause and the fix for each failed check.
 
----
 
 ## 7. Claude desktop worktree sessions
 
@@ -378,7 +345,6 @@ bridge follows the same rule.
 - **This is not specific to the bridge.** Plain `.claude/settings.json` and `.claude/skills` content
   behaves the same way in these sessions.
 
----
 
 ## 8. Verification evidence
 
@@ -1076,8 +1042,6 @@ Write and NotebookEdit, without a filter.
   entries of a OneDrive folder, but nothing was copied there.
 - The terminal Claude Code CLI on the test machine (its login had expired), and cloud sessions.
 
----
-
 ## 9. Alternatives considered
 
 | Option | Decision | Reason |
@@ -1090,8 +1054,6 @@ Write and NotebookEdit, without a filter.
 | Make `.claude/skills` the canonical folder | rejected | Codex and Junie don't read it, and `.agents/skills` is the emerging standard. |
 | One `.gitignore` in `.claude/skills` for all copies | replaced | It hid Claude-only skills from git, and it did nothing where a team already had its own file there. |
 | **A local copy driven by Claude Code hooks, each copy ignoring itself** | **chosen** | It needs no setup, no symlinks and no generated files in version control. It works on every OS, in both VCSs and next to existing `.claude` content. Python's `venv` and pytest's cache use the same self-ignoring pattern. |
-
----
 
 ## 10. Limitations and risks
 
@@ -1113,7 +1075,6 @@ Write and NotebookEdit, without a filter.
 | A folder that the bridge left to git keeps the copy's `.gitignore` | Git ignores new files in that folder. | Delete that `.gitignore` when you work in the folder. Back on the branch with the skill in `.agents/skills`, the bridge makes the copy again. |
 | The two implementations drift apart | One platform starts behaving differently from the others. | One test suite runs both implementations against the same scenarios. |
 
----
 
 ## 11. Exit plan
 
@@ -1126,17 +1087,3 @@ When Claude Code reads `.agents/skills` itself:
    scripts need it, and the anchor unless Claude-only skills live in `.claude/skills`.
 
 The skills themselves stay where they are, in `.agents/skills`.
-
----
-
-## 12. References
-
-- Claude Code feature request for `.agents/skills`:
-  [anthropics/claude-code#31005](https://github.com/anthropics/claude-code/issues/31005)
-- Agent Skills specification: <https://agentskills.io/specification>
-- Claude Code skills documentation: <https://code.claude.com/docs/en/skills>
-- Kit documentation: [`agent-skills-bridge.md`](../plugins/agent-skills-bridge/skills/installing-agent-skills-bridge/assets/kit/hooks/agent-skills-bridge.md),
-  which the installer puts into every project as `.claude/hooks/agent-skills-bridge.md`
-- Tests and where they passed: [testing.md](testing.md)
-- The tool behaviour described here was checked against each tool's documentation in November 2026.
-  Cursor's duplicate listing is documented only on its forum.
