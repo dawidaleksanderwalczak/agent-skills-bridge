@@ -1,5 +1,6 @@
 """Tests for the plugin and its installer skill: the plugin and the marketplace file, the skill
-folder, and the installer in throwaway projects.
+folder, and the installer in throwaway projects. The plugin's other skill, the uninstaller, has
+its tests in test_uninstall_bridge.py, which builds on this file.
 
 Run:  python3 tests/test_install_bridge.py          (Windows: py -3.11 tests\\test_install_bridge.py)
 
@@ -20,13 +21,16 @@ import re
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 import urllib.parse
 from pathlib import Path
+from typing import Any, Callable, cast
 
 sys.dont_write_bytecode = True  # a test loads the installer as a module: no __pycache__ in the skill folder
 
@@ -35,6 +39,7 @@ MARKETPLACE = REPO / ".claude-plugin" / "marketplace.json"
 PLUGIN = REPO / "plugins" / "agent-skills-bridge"
 MANIFEST = PLUGIN / ".claude-plugin" / "plugin.json"
 SKILL = PLUGIN / "skills" / "installing-agent-skills-bridge"
+REMOVING = PLUGIN / "skills" / "uninstalling-agent-skills-bridge"  # the plugin's other skill
 INSTALLER = SKILL / "scripts" / "install_bridge.py"
 KIT = SKILL / "assets" / "kit"
 
@@ -54,31 +59,34 @@ KIT_FILES = {
 }
 WINDOWS = os.name == "nt"
 
-SCRATCH = None
-ENV = None
+SCRATCH: Path = None  # set by setUpModule()  # pyright: ignore[reportAssignmentType]
+ENV: dict[str, str] = None  # set by setUpModule()  # pyright: ignore[reportAssignmentType]
 
 
 def setUpModule():
     global SCRATCH, ENV
-    SCRATCH = Path(tempfile.mkdtemp(prefix="asb-install-test-"))
+    SCRATCH = Path(tempfile.mkdtemp(prefix="asb-install-test-"))  # set once, before any test runs  # pyright: ignore[reportConstantRedefinition]
     empty = SCRATCH / "gitconfig"
     empty.write_text("", encoding="utf-8")
     temp = SCRATCH / "temp"  # where the installer keeps the files it replaced: gone with the tests
     temp.mkdir()
-    ENV = dict(os.environ, GIT_CONFIG_GLOBAL=str(empty), GIT_CONFIG_NOSYSTEM="1", TMPDIR=str(temp), TEMP=str(temp), TMP=str(temp))
+    ENV = dict(os.environ, GIT_CONFIG_GLOBAL=str(empty), GIT_CONFIG_NOSYSTEM="1", TMPDIR=str(temp), TEMP=str(temp), TMP=str(temp))  # set once, before any test runs  # pyright: ignore[reportConstantRedefinition]
     for name in ("ASB_CMD", "AGENT_SKILLS_BRIDGE", "CLAUDE_PROJECT_DIR"):
         ENV.pop(name, None)
 
 
 def tearDownModule():
-    def writable(function, path, _):
+    def writable(function: Callable[..., object], path: str | Path, _: object) -> None:
         os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
         function(path)
 
-    shutil.rmtree(SCRATCH, onerror=writable)
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(SCRATCH, onexc=writable)
+    else:
+        shutil.rmtree(SCRATCH, onerror=writable)
 
 
-def kit(target):
+def kit(target: str) -> bytes:
     """The kit's file for a path in the project, with LF line ends: what the installer writes."""
     return (KIT / KIT_FILES[target]).read_bytes().replace(b"\r\n", b"\n")
 
@@ -86,7 +94,7 @@ def kit(target):
 KIT_HOOKS = json.loads(kit(SETTINGS))["hooks"]
 
 
-def install(*flags, cwd=None, python=None, env=None):
+def install(*flags: str, cwd: Path | None = None, python: str | None = None, env: dict[str, str] | None = None, timeout: int = 300) -> tuple[int, Any, str]:
     """Run the installer the way the skill says. Returns (exit code, report, stderr)."""
     done = subprocess.run(
         [python or sys.executable, "-I", "-S", str(INSTALLER), *flags],
@@ -94,21 +102,22 @@ def install(*flags, cwd=None, python=None, env=None):
         env=env or ENV,
         stdin=subprocess.DEVNULL,
         capture_output=True,
-        timeout=300,
+        timeout=timeout,
     )
     out = done.stdout.decode("utf-8")
     return done.returncode, json.loads(out) if out.strip() else None, done.stderr.decode("utf-8", "replace")
 
 
-def installer_module():
+def installer_module() -> Any:
     """The installer as a module, for the few functions that are tested by themselves."""
     spec = importlib.util.spec_from_file_location("install_bridge", INSTALLER)
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-def running(pid):
+def running(pid: int) -> bool:
     """True while a process with this id runs. One that has ended and waits to be collected, as it
     does in a container that has nothing to collect it, does not count."""
     if WINDOWS:
@@ -128,7 +137,7 @@ def running(pid):
     return True
 
 
-def gone(pid, tries=100):
+def gone(pid: int, tries: int = 100) -> bool:
     """True once a process has ended; waits up to ten seconds for that."""
     for _ in range(tries):
         if not running(pid):
@@ -137,16 +146,16 @@ def gone(pid, tries=100):
     return False
 
 
-def tool(*argv, cwd=None, check=True, feed=None):
-    done = subprocess.run(argv, cwd=cwd, env=ENV, capture_output=True, input=feed, timeout=300, **({} if feed is not None else {"stdin": subprocess.DEVNULL}))
+def tool(*argv: str, cwd: Path | None = None, check: bool = True, feed: bytes | None = None) -> str:
+    done = subprocess.run(argv, cwd=cwd, env=ENV, capture_output=True, input=feed, timeout=300, **cast(dict[str, Any], {} if feed is not None else {"stdin": subprocess.DEVNULL}))
     if check and done.returncode != 0:
         raise AssertionError("%s failed: %s" % (" ".join(map(str, argv)), done.stderr.decode("utf-8", "replace")))
     return done.stdout.decode("utf-8", "replace")
 
 
-def bridge_commands(settings):
+def bridge_commands(settings: dict[str, Any]) -> list[tuple[str, str]]:
     """Every hook command of the bridge in a settings object, as (event, command)."""
-    found = []
+    found: list[tuple[str, str]] = []
     for event, groups in settings.get("hooks", {}).items():
         for group in groups:
             for hook in group.get("hooks", []):
@@ -155,9 +164,9 @@ def bridge_commands(settings):
     return found
 
 
-def files_of(root):
+def files_of(root: Path) -> dict[str, bytes]:
     """Every file of a project outside .git and .svn, as {path: bytes}."""
-    found = {}
+    found: dict[str, bytes] = {}
     for path in root.rglob("*"):
         rel = path.relative_to(root).as_posix()
         if path.is_file() and not rel.startswith((".git/", ".svn/")):
@@ -166,12 +175,12 @@ def files_of(root):
 
 
 class Case(unittest.TestCase):
-    def folder(self, name="project"):
+    def folder(self, name: str = "project") -> Path:
         root = Path(tempfile.mkdtemp(prefix="p-", dir=SCRATCH)) / name
         root.mkdir()
         return root
 
-    def project(self, name="project"):
+    def project(self, name: str = "project") -> Path:
         """A new git repository."""
         root = self.folder(name)
         self.git(root, "init", "-q")
@@ -179,16 +188,16 @@ class Case(unittest.TestCase):
             self.git(root, "config", key, value)
         return root
 
-    def git(self, root, *arguments, check=True):
+    def git(self, root: Path, *arguments: str, check: bool = True) -> str:
         return tool("git", "-C", str(root), *arguments, check=check)
 
-    def write(self, root, rel, content):
+    def write(self, root: Path, rel: str, content: bytes | str) -> Path:
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content if isinstance(content, bytes) else content.encode("utf-8"))
         return path
 
-    def link(self, link, target):
+    def link(self, link: Path, target: Path) -> None:
         """A folder link the way people make one: a junction on Windows, a symlink elsewhere."""
         link.parent.mkdir(parents=True, exist_ok=True)
         if WINDOWS:
@@ -197,7 +206,7 @@ class Case(unittest.TestCase):
             os.symlink(target, link, target_is_directory=True)
         self.addCleanup(lambda: os.rmdir(link) if WINDOWS else os.unlink(link))
 
-    def program(self, folder, name, content=b"", ending=".exe"):
+    def program(self, folder: Path, name: str, content: bytes | str = b"", ending: str = ".exe") -> str:
         """A file that PATH would find under this name: with an ending on Windows, executable elsewhere."""
         path = self.write(folder, name + (ending if WINDOWS else ""), content)
         os.chmod(path, 0o755)
@@ -205,21 +214,45 @@ class Case(unittest.TestCase):
             self.skipTest("the temp folder lets no file be a program")
         return str(path)
 
-    def run_installer(self, root, *flags, expect=0):
+    def plant(self, folder: Path, marker: Path, names: tuple[str, ...]) -> None:
+        """Programs under these names, for sh and for Windows. One that is started leaves the marker."""
+        for name in names:
+            os.chmod(self.write(folder, name, "#!/bin/sh\n: > '%s'\n" % marker.as_posix()), 0o755)
+            self.write(folder, name + ".cmd", '@echo ran> "%s"\r\n' % marker)
+
+    def git_of_another_system(self) -> Path:
+        """A folder with a git that names a top folder which is not there, as a git of MSYS2 or
+        Cygwin does for a Windows Python, and that answers nothing else."""
+        folder = self.folder("other-git")
+        if WINDOWS:
+            self.write(folder, "git.cmd", '@echo off\r\nif "%~1"=="-C" if "%~3"=="rev-parse" if "%~4"=="--show-toplevel" if "%~5"=="" (echo /c/no/such/folder& exit /b 0)\r\nexit /b 1\r\n')
+        else:
+            self.program(folder, "git", '#!/bin/sh\nif [ $# = 4 ] && [ "$1" = -C ] && [ "$3 $4" = "rev-parse --show-toplevel" ]; then echo /no/such/folder; exit 0; fi\nexit 1\n')
+        return folder
+
+    def no_new_file_in(self, folder: Path) -> None:
+        """Windows: let the folder take no new file from this user, as a share does that is only
+        to be read, or a folder of another owner. The files in it stay the user's to change."""
+        user = os.environ.get("USERNAME", "")
+        if subprocess.run(["icacls", str(folder), "/deny", "%s:(WD)" % user], capture_output=True, stdin=subprocess.DEVNULL).returncode != 0:
+            self.skipTest("icacls sets no rule for a folder here")
+        self.addCleanup(subprocess.run, ["icacls", str(folder), "/remove:d", user], capture_output=True, stdin=subprocess.DEVNULL)
+
+    def run_installer(self, root: Path, *flags: str, expect: int = 0) -> Any:
         code, report, err = install("--project", str(root), *flags)
         self.assertEqual(code, expect, "exit code %s, report: %s\n%s" % (code, json.dumps(report, indent=1), err))
         self.assertEqual(err, "", "the installer writes nothing to stderr")
         return report
 
-    def actions(self, report):
+    def actions(self, report: dict[str, Any]) -> dict[str, str]:
         return {entry["path"]: entry["action"] for entry in report["files"]}
 
-    def blocker(self, report, ident):
+    def blocker(self, report: dict[str, Any], ident: str) -> dict[str, Any]:
         ids = [entry["id"] for entry in report["blockers"]]
         self.assertIn(ident, ids)
         return report["blockers"][ids.index(ident)]
 
-    def assert_kit_installed(self, root, git_files=True):
+    def assert_kit_installed(self, root: Path, git_files: bool = True) -> None:
         for target in (SH, PS1, DOC):
             self.assertEqual((root / target).read_bytes(), kit(target), target)
         settings = json.loads((root / SETTINGS).read_bytes().decode("utf-8-sig"))
@@ -235,12 +268,13 @@ class Case(unittest.TestCase):
 NAME = r"^[a-z0-9]+(-[a-z0-9]+)*$"
 
 
-def frontmatter():
+def frontmatter() -> tuple[dict[str, str], list[str]]:
     """SKILL.md as (frontmatter fields, lines of the body)."""
     lines = (SKILL / "SKILL.md").read_text(encoding="utf-8").split("\n")
     if lines[0] != "---":
         raise AssertionError("the frontmatter must open on the first line")
     end = lines.index("---", 1)
+    fields: dict[str, str]
     fields, key = {}, None
     for line in lines[1:end]:
         if line.startswith(" ") and key:
@@ -251,7 +285,7 @@ def frontmatter():
     return fields, lines[end + 1 :]
 
 
-def files_in(folder):
+def files_in(folder: Path) -> list[str]:
     return sorted(path.relative_to(folder).as_posix() for path in folder.rglob("*") if path.is_file() and "__pycache__" not in path.parts)
 
 
@@ -287,7 +321,7 @@ class Plugin(unittest.TestCase):
         self.assertTrue(self.manifest["description"])
         self.assertTrue(self.manifest["author"]["name"])
         for field in ("homepage", "repository"):
-            url = urllib.parse.urlsplit(self.manifest[field])
+            url = urllib.parse.urlsplit(cast(str, self.manifest[field]))
             self.assertEqual(url.scheme, "https", field)
             self.assertTrue(url.netloc and url.path.strip("/"), field)
         self.assertEqual(self.manifest["license"], frontmatter()[0]["license"])
@@ -305,25 +339,32 @@ class Plugin(unittest.TestCase):
             self.assertNotIn('"email"', text, path.name)
             self.assertNotRegex(text, r"[\w.+-]+@[\w-]+\.\w", path.name)
 
-    def test_plugin_brings_the_one_skill_and_nothing_else(self):
+    def test_plugin_brings_its_two_skills_and_nothing_else(self):
         """No hooks, commands, agents, servers or programs: installing the plugin changes no session
-        until the user types the skill's name."""
-        expected = sorted([".claude-plugin/plugin.json", "README.md", *("skills/%s/%s" % (SKILL.name, name) for name in files_in(SKILL))])
-        self.assertEqual(files_in(PLUGIN), expected)
+        until the user types the name of one of its skills."""
+        self.assertEqual(sorted(path.name for path in (PLUGIN / "skills").iterdir()), [SKILL.name, REMOVING.name])
+        expected = sorted([".claude-plugin/plugin.json", *("skills/%s/%s" % (skill.name, name) for skill in (SKILL, REMOVING) for name in files_in(skill))])
+        self.assertEqual(files_in(PLUGIN), expected, "the plugin has no README of its own: the repository's is the one place that says how to use it")
         self.assertEqual(files_in(MARKETPLACE.parent), ["marketplace.json"])
         for key in ("skills", "commands", "agents", "hooks", "mcpServers", "lspServers", "outputStyles", "workflows", "experimental", "userConfig", "channels", "dependencies"):
             self.assertNotIn(key, self.manifest)
             self.assertNotIn(key, self.entry)
 
-    def test_readmes_give_the_install_line_and_the_command(self):
+    def test_readme_gives_the_install_line_and_the_commands(self):
         name = self.manifest["name"]
-        repository = urllib.parse.urlsplit(self.manifest["repository"]).path.strip("/")
-        for readme in (REPO / "README.md", PLUGIN / "README.md"):
-            text = readme.read_text(encoding="utf-8")
-            where = readme.relative_to(REPO).as_posix()
-            self.assertIn("/plugin install %s --marketplace %s\n" % (name, repository), text, where)
-            self.assertIn("/plugin install %s@%s\n" % (name, self.market["name"]), text, where)
-            self.assertIn("/%s:%s\n" % (name, SKILL.name), text, where)
+        repository = urllib.parse.urlsplit(cast(str, self.manifest["repository"])).path.strip("/")
+        text = (REPO / "README.md").read_text(encoding="utf-8")
+        self.assertIn("/plugin install %s --marketplace %s\n" % (name, repository), text)
+        self.assertIn("/plugin install %s@%s\n" % (name, self.market["name"]), text)
+        for skill in (SKILL, REMOVING):
+            self.assertIn("/%s:%s\n" % (name, skill.name), text)
+        self.assertNotRegex(text, r"(?m)^(<<<<<<<|=======|>>>>>>>)( |$)", "a merge left its marks in the README")
+
+    def test_readme_names_the_page_for_a_removal_by_hand(self):
+        """The uninstaller needs Python. The README leads to the page that needs none."""
+        page = REMOVING / "references" / "removing-by-hand.md"
+        self.assertIn("](%s)" % page.relative_to(REPO).as_posix(), (REPO / "README.md").read_text(encoding="utf-8"))
+        self.assertTrue(page.is_file())
 
     def test_claude_code_accepts_the_plugin(self):
         claude = shutil.which("claude")
@@ -338,7 +379,8 @@ class Plugin(unittest.TestCase):
             self.assertIn("Validation passed", out)
             self.assertNotIn("has no line that installs", out, "the README must hold the install line")
         if "Provides:" in out:  # Claude Code 2.1.326 and newer list what the plugin brings
-            self.assertIn("skills: %s:%s" % (self.manifest["name"], SKILL.name), out)
+            for skill in (SKILL, REMOVING):
+                self.assertIn("skills: %s:%s" % (self.manifest["name"], skill.name), out)
 
 
 class SkillFolder(unittest.TestCase):
@@ -386,12 +428,12 @@ class SkillFolder(unittest.TestCase):
 
     def test_installer_imports_the_standard_library_only(self):
         tree = ast.parse(INSTALLER.read_text(encoding="utf-8"))
-        modules = set()
+        modules: set[str] = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 modules.update(alias.name.split(".")[0] for alias in node.names)
             elif isinstance(node, ast.ImportFrom):
-                modules.add(node.module.split(".")[0])
+                modules.add(cast(str, node.module).split(".")[0])
         self.assertLessEqual(modules, set(sys.stdlib_module_names))
 
     def test_help_documents_the_exit_codes(self):
@@ -403,10 +445,10 @@ class SkillFolder(unittest.TestCase):
         self.assertNotIn("\x1b", out, "no colour codes, also where Python 3.14 is told to force them")
 
 
-OLDER = []  # what older_python() found, looked for once
+OLDER: list[str | None] = []  # what older_python() found, looked for once
 
 
-def older_python():
+def older_python() -> str | None:
     """The oldest Python on this machine that the installer hands over from (3.6 to 3.10), or None.
     The oldest one, because it differs most from the Python that the tests run on."""
     if not OLDER:
@@ -414,7 +456,7 @@ def older_python():
         if WINDOWS and shutil.which("py"):
             listing = subprocess.run(["py", "-0p"], capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout
             candidates += [match.group(0).strip() for match in re.finditer(r"[A-Za-z]:\\.*python\.exe", listing)]
-        found = []
+        found: list[tuple[tuple[int, ...], str]] = []
         for candidate in filter(None, candidates):
             try:
                 probe = subprocess.run([candidate, "-c", "import sys; print('%d %d' % sys.version_info[:2])"], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
@@ -553,7 +595,7 @@ class OlderPython(Case):
         path, so the installer must not go on with it."""
         module = installer_module()
         other = "posix" if WINDOWS else "nt"
-        module.pythons_on_path = lambda avoid=(): [[sys.executable, "-c", "print('3.99.0 final %s')" % other]]
+        module.pythons_on_path = lambda avoid=(): [[sys.executable, "-c", "print('3.99.0 final %s')" % other]]  # a lambda takes no annotation  # pyright: ignore[reportUnknownLambdaType]
         answer = io.StringIO()
         with contextlib.redirect_stdout(answer):
             code = module.go_on_with_a_newer_python()
@@ -566,7 +608,7 @@ class OlderPython(Case):
     # before the installer starts. What it then finds on PATH and starts is real.
     PLAYED = "import runpy, sys; sys.version_info = (3, 9, 6, 'final', 0); sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')"
 
-    def start_older(self, *flags, path, cwd=None):
+    def start_older(self, *flags: str, path: str, cwd: Path | None = None) -> tuple[int, Any, str, bool]:
         """Start the installer with a Python that is too old for it. Returns (exit code, report,
         stderr, whether that Python was a real one)."""
         old = older_python()
@@ -654,7 +696,7 @@ class Programs(Case):
 
     LIMIT = 10  # seconds; enough for two programs to start on a slow machine
 
-    def out_of_time(self, argv, record, module=None):
+    def out_of_time(self, argv: list[str], record: Path, module: Any = None) -> int:
         """Run a program that will not answer within LIMIT and that puts the process id of a second
         program on record. Checks that the wait ends with the limit, and returns that id."""
         module = module or installer_module()
@@ -664,12 +706,12 @@ class Programs(Case):
         self.assertTrue(record.is_file(), "the program did not get as far as starting the second one within the limit")
         second = int(record.read_text())
         if not WINDOWS:
-            self.addCleanup(lambda: running(second) and os.kill(second, signal.SIGKILL))
+            self.addCleanup(lambda: running(second) and os.kill(second, signal.SIGKILL))  # Windows does not get here  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownArgumentType]
         self.assertEqual(answer, (None, "", "no answer within %d seconds" % self.LIMIT))
         self.assertLess(took, self.LIMIT + 5, "the wait must end with the time limit, not with the programs")
         return second
 
-    def hangs(self, how, module=None):
+    def hangs(self, how: str, module: Any = None) -> int:
         folder = self.folder("hangs")
         script = self.write(folder, "hangs.py", HANGS)
         return self.out_of_time([sys.executable, "-I", "-S", str(script), how, str(folder / "second.pid")], folder / "second.pid", module)
@@ -698,7 +740,7 @@ class Programs(Case):
                 SUSPENDED = module.Job.SUSPENDED
                 handle, let_run = None, False
 
-                def __init__(self, process):
+                def __init__(self, process: subprocess.Popen[bytes]) -> None:
                     pass  # the program stays as it was started: suspended
 
                 def close(self):
@@ -710,8 +752,8 @@ class Programs(Case):
             module = installer_module()
 
             class Refused(module.Job):
-                def __init__(self, process):
-                    super().__init__(process)
+                def __init__(self, process: subprocess.Popen[bytes]) -> None:
+                    super().__init__(process)  # the installer's Job, which the checker cannot see  # pyright: ignore[reportUnknownMemberType]
                     self.close()
 
             module.Job = Refused
@@ -735,7 +777,142 @@ class Programs(Case):
 
 class Lookup(Case):
     """Where the installer looks for git, svn and the shells: in the absolute folders of PATH, and
-    never in the project or the working directory, however PATH spells them."""
+    never in the project, in a folder of it or in the working directory, however PATH spells them.
+    What it starts gets a PATH of the same kind: the project is input."""
+
+    # git, svn and the tools that the bridge's script starts by name.
+    TOOLS = ("git", "svn", "rm", "mv", "cp", "mkdir", "chmod", "touch", "find", "sed", "tr", "cut", "head", "grep", "date", "sleep")
+
+    def test_programs_in_the_project_are_not_started_however_path_names_it(self):
+        """The installer starts git and svn by PATH, and the bridge's status command a handful of
+        tools more. None of them may be one that lies in the project, whatever PATH says: the
+        project first, a folder below its top, the project alone, or no PATH at all, which a shell
+        takes for the working directory. A dry run starts none either."""
+        for name, path, finds_git in (  # a lambda takes no annotation  # pyright: ignore[reportUnknownVariableType]
+            ("the project and a folder in it come first", lambda root: os.pathsep.join([str(root), str(root / "tools"), os.curdir, "", ENV["PATH"]]), True),  # a lambda takes no annotation  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+            ("nothing but the project", lambda root: os.pathsep.join([str(root), str(root / "tools")]), False),  # a lambda takes no annotation  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+            ("no PATH at all", lambda root: None, False),  # a lambda takes no annotation  # pyright: ignore[reportUnknownLambdaType]
+        ):
+            with self.subTest(name):
+                root = self.project()
+                marker = root.parent / "ran"
+                for folder in (root, root / "tools"):
+                    self.plant(folder, marker, self.TOOLS)
+                env = {key: value for key, value in ENV.items() if key != "PATH"}
+                if path(root) is not None:
+                    env["PATH"] = cast(str, path(root))
+                for flags, outcome in ((("--dry-run",), "would change"), ((), "installed")):
+                    code, report, err = install("--project", str(root), *flags, cwd=root, env=env)
+                    self.assertEqual((code, err), (0, ""), report)
+                    self.assertEqual(report["outcome"], outcome, report)
+                    self.assertFalse(marker.exists(), "a program of the project was started (%s)" % outcome)
+                self.assert_kit_installed(root)
+                self.assertTrue(any("runs the bridge" in line for line in report["status"]), report["status"])
+                self.assertEqual(any("no git is on PATH" in note for note in report["notes"]), not finds_git, report["notes"])
+
+    def test_without_project_no_program_of_the_repository_around_is_started(self):
+        """Without --project, git names the project, and git is found by PATH. Every folder that
+        git may name must be out of PATH before that, not only the working directory: git passes
+        over a folder whose .git is no repository and names one further up."""
+        for name in ("the working directory lies below the top", "a folder in between holds a .git that is no repository"):
+            with self.subTest(name):
+                root = self.project()
+                deep = root / "sub" / "deep"
+                deep.mkdir(parents=True)
+                if "in between" in name:
+                    (root / "sub" / ".git").mkdir()
+                marker = root.parent / "ran"
+                self.plant(root / "tools", marker, ("git", "svn"))
+                code, report, err = install("--dry-run", cwd=deep, env=dict(ENV, PATH=os.pathsep.join([str(root / "tools"), ENV["PATH"]])))
+                self.assertEqual((code, err), (0, ""), report)
+                self.assertFalse(marker.exists(), "a program of the repository was started")
+                self.assertTrue(os.path.samefile(report["project"], root), "the git that PATH has outside the repository named the project")
+
+    def test_a_folder_of_the_project_is_known_in_any_spelling(self):
+        """PATH can name a folder of the project in a spelling of its own. The file system is
+        asked, so each of them counts: a link, a prefix, the name of a share, another letter case."""
+        module = installer_module()
+        base = self.folder("spellings")
+        project, other = base / "project", base / "project-too"
+        tools = project / "tools"
+        for folder in (tools, other / "tools"):
+            folder.mkdir(parents=True)
+        self.link(base / "alias", project)
+        spellings = {
+            "as it is": str(tools),
+            "with a separator at its end": str(tools) + os.sep,
+            "through a link": str(base / "alias" / "tools"),
+            "a folder that is not there yet": str(tools / "bin"),
+        }
+        if WINDOWS:
+            spellings["with the prefix for long paths"] = "\\\\?\\" + str(tools)
+            drive, rest = os.path.splitdrive(str(tools))
+            share = "\\\\localhost\\%s$%s" % (drive[:1], rest)
+            if len(drive) == 2 and os.path.isdir(share):
+                spellings["by the name of a share"] = share
+        if os.path.isdir(str(tools).swapcase()):  # only where the file system takes either letter case for the same folder
+            spellings["in another letter case"] = str(tools).swapcase()
+        for name, spelling in spellings.items():
+            with self.subTest(name):
+                self.assertTrue(module.inside(spelling, str(project)), spelling)
+                self.assertTrue(module.inside(spelling, str(base / "alias")), "and with the project under its other name")
+        for name, outside in (("a folder next to the project whose name begins the same", str(other / "tools")), ("the folder above the project", str(base))):
+            with self.subTest(name):
+                self.assertFalse(module.inside(outside, str(project)), outside)
+        with self.subTest("a name that is no path, as a git may answer with"):
+            self.assertFalse(module.inside(str(tools), str(project) + "\0"))
+            module.inside(str(tools) + "\0", str(project))  # whatever the answer is, it is one
+
+    def test_path_for_the_bridge_names_no_folder_of_the_project(self):
+        module = installer_module()
+        base = self.folder("path")
+        project, tools = base / "project", base / "tools"
+        for folder in (project, tools):
+            folder.mkdir()
+        self.link(base / "alias", project)
+        (project / "node_modules" / ".bin").mkdir(parents=True)
+        installer = module.Installer(argparse.Namespace(project=str(project), dry_run=True, fix_gitignore=False))
+        installer.root = project
+        inputs = [str(project), "", os.curdir, "relative", os.getcwd(), str(base / "alias"), str(project / "node_modules" / ".bin"), str(base / "alias" / "node_modules")]
+        before = dict(os.environ)
+        try:
+            os.environ["ASB_CMD"] = "session"
+            os.environ["PATH"] = os.pathsep.join(inputs + ['"%s"' % tools if WINDOWS else str(tools)])
+            environment = installer.environment()
+            os.environ["PATH"] = os.pathsep.join(inputs)
+            nothing_left = installer.environment()
+            del os.environ["PATH"]
+            no_path = installer.environment()
+            os.environ["PATH"] = os.pathsep.join(inputs + [str(tools)])
+            installer.keep_out_of_path(project)
+            own_path = os.environ["PATH"]
+        finally:
+            os.environ.clear()
+            os.environ.update(before)
+        self.assertEqual(environment["PATH"], str(tools), "the project, a folder in it, each of them by another name, the working directory and what counts from it are out")
+        self.assertNotIn("ASB_CMD", environment, "the run must not pass for a hook's")
+        for name, left in (("only folders of the project", nothing_left), ("no PATH", no_path)):
+            folders = left["PATH"].split(os.pathsep)
+            self.assertTrue(folders and all(os.path.isabs(folder) and os.path.isdir(folder) for folder in folders), "%s: an empty PATH is the working directory to a shell, so the system's folders stand in: %r" % (name, left["PATH"]))
+        self.assertEqual(own_path, str(tools), "the installer's own PATH, which git and svn get, names no folder of the project either, and none that counts from where they run")
+
+    def test_a_git_that_spells_the_top_folder_its_own_way_is_not_believed(self):
+        """A git that is built for another system, one of MSYS2 or Cygwin on Windows, names the
+        top folder in a spelling that leads this Python nowhere. Without --project nobody knows
+        the project then, and nothing is installed. A project that was named needs no git."""
+        root = self.folder()
+        env = dict(ENV, PATH=os.pathsep.join([str(self.git_of_another_system()), ENV["PATH"]]))
+        for flags in (("--dry-run",), ()):
+            code, report, err = install(*flags, cwd=root, env=env)
+            self.assertEqual((code, err), (1, ""), report)
+            self.assertEqual(report["outcome"], "blocked")
+            self.assertIn("--project", self.blocker(report, "top-folder-unknown")["fix"])
+            self.assertEqual(files_of(root), {})
+        code, report, err = install("--project", str(root), env=env)
+        self.assertEqual((code, err), (0, ""), report)
+        self.assertEqual(report["outcome"], "installed", report)
+        self.assertFalse(any("inside the git repository" in note for note in report["notes"]), report["notes"])
+        self.assert_kit_installed(root)
 
     def test_a_program_of_that_name_in_the_project_is_not_taken_and_hides_nothing(self):
         module = installer_module()
@@ -787,6 +964,124 @@ class PuttingBack(Case):
                 self.assertIn("x.sh: Access is denied", said)
                 self.assertNotIn("None", said)
                 self.assertEqual("earlier versions are in" in said, replaced)
+
+
+class Drafts(Case):
+    """A file is written beside its place and then moved into it, so that no reader ever sees half
+    a file. The draft is the run's own: its name is made up, and it is created in one step that
+    fails where the name is taken."""
+
+    @staticmethod
+    def look(path: Path) -> tuple[int, str | list[str] | bytes]:
+        """What lies at a path: its kind and mode, and what a link leads to, a folder holds or a
+        file says."""
+        info = os.lstat(path)
+        if stat.S_ISLNK(info.st_mode):
+            return info.st_mode, os.readlink(path)
+        return info.st_mode, sorted(os.listdir(path)) if stat.S_ISDIR(info.st_mode) else path.read_bytes()
+
+    def test_what_lies_next_to_a_file_is_neither_followed_nor_taken(self):
+        """Whatever the project holds under a likely name for a draft stays somebody's: a link is
+        not written through, a file is not taken, and a folder is neither in the way nor changed.
+        One lies next to a file that is there, the settings, and one next to a file that is new."""
+        own = '{\n  "model": "sonnet"\n}\n'
+        for name in ("a link to a file outside the project", "a file", "a folder"):
+            with self.subTest(name):
+                root = self.project()
+                self.write(root, SETTINGS, own)
+                outside = self.write(root.parent, "outside.txt", "not the project's")
+                planted = [root / (target + ".installing") for target in (SETTINGS, SH)]
+                for path in planted:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    if name == "a folder":
+                        path.mkdir()
+                    elif name == "a file":
+                        path.write_text("somebody's", encoding="utf-8")
+                    else:
+                        try:
+                            os.symlink(outside, path)
+                        except OSError:
+                            self.skipTest("this system lets a test make no link to a file")
+                before = [self.look(path) for path in planted]
+                report = self.run_installer(root)
+                self.assertEqual(report["outcome"], "installed")
+                self.assertEqual(outside.read_text(encoding="utf-8"), "not the project's", "written through a link")
+                self.assertEqual([self.look(path) for path in planted], before)
+                for target in (SETTINGS, SH):
+                    self.assertFalse(os.path.islink(root / target), target)
+                self.assert_kit_installed(root)
+                self.assertEqual(json.loads((root / SETTINGS).read_bytes())["model"], "sonnet")
+                entries = sorted(os.listdir(root / ".claude")) + sorted(os.listdir(root / ".claude" / "hooks"))
+                self.assertEqual([entry for entry in entries if "installing" in entry], [Path(SETTINGS).name + ".installing", Path(SH).name + ".installing"], "the run's own drafts are gone")
+                shutil.rmtree(report["backups"])
+
+    @unittest.skipIf(WINDOWS, "Windows has no such modes")
+    def test_a_new_file_gets_the_mode_of_any_new_file_and_a_replaced_one_keeps_its_own(self):
+        """A draft that is its owner's alone is right for a file that is there, until it has that
+        file's mode, and wrong for a new file: a teammate on the same machine, or a container,
+        must read the kit. So the draft of a new file is made as any new file is."""
+        self.addCleanup(os.umask, os.umask(0o027))  # a mask under which a new file is not its owner's alone
+        root = self.project()
+        plain = self.write(root.parent, "plain.txt", "what this mask makes of a new file")
+        self.assertEqual(stat.S_IMODE(os.stat(plain).st_mode), 0o640, "control")
+        self.run_installer(root)
+        for target in KIT_FILES:
+            self.assertEqual(stat.S_IMODE(os.stat(root / target).st_mode), 0o640, target)
+        self.write(root, SH, kit(SH) + b"# local change\n")
+        os.chmod(root / SH, 0o750)
+        report = self.run_installer(root)
+        self.assertEqual(self.actions(report)[SH], "replace")
+        self.assertEqual(stat.S_IMODE(os.stat(root / SH).st_mode), 0o750)
+        shutil.rmtree(report["backups"])
+
+    @unittest.skipUnless(hasattr(os, "setxattr"), "this system has no rules of that kind")
+    def test_a_folder_with_its_own_rule_for_new_files_is_obeyed(self):
+        """A folder can carry a rule for the mode of the files that are made in it, a default
+        ACL, which counts in the place of the user's mask."""
+        root = self.project()
+        # For the owner everything, for the group reading, for all others nothing.
+        rule = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", tag, rights, 0xFFFFFFFF) for tag, rights in ((0x01, 7), (0x04, 5), (0x20, 0)))
+        try:
+            os.setxattr(root, "system.posix_acl_default", rule)  # the test runs only where os has it  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        except OSError:
+            self.skipTest("this file system takes no such rule")
+        plain = self.write(root, "plain/plain.txt", "what the rule makes of a new file")
+        mode = stat.S_IMODE(os.stat(plain).st_mode)
+        if mode == stat.S_IMODE(os.stat(self.write(root.parent, "plain.txt", "and the mask alone")).st_mode):
+            self.skipTest("the rule and the user's mask make the same of a new file here")
+        self.run_installer(root)
+        for target in KIT_FILES:
+            self.assertEqual(stat.S_IMODE(os.stat(root / target).st_mode), mode, target)
+
+    @unittest.skipUnless(WINDOWS, "elsewhere such a folder is one that cannot be written to, which Blockers has")
+    def test_a_folder_that_takes_no_new_file_stops_the_run_at_once(self):
+        """A folder that lets this user change its files and make none. tempfile.mkstemp() of an
+        older Python tries one name after another there without end (Python 3.11.9), so the
+        installer makes its drafts itself, and a first refusal is the answer."""
+        root = self.project()
+        own = '{\n  "model": "sonnet"\n}\n'
+        self.write(root, SETTINGS, own)
+        (root / ".claude" / "skills").mkdir()
+        self.no_new_file_in(root / ".claude" / "skills")
+        code, report, err = install("--project", str(root), timeout=120)
+        self.assertEqual((code, err), (1, ""), report)
+        self.assertIn("Everything was put back", self.blocker(report, "write-failed")["message"])
+        self.assertEqual(files_of(root), {SETTINGS: own.encode()}, "the scripts and the hooks that were written before the refusal are gone again")
+        self.assertFalse((root / ".claude" / "hooks").exists())
+
+    def test_a_draft_that_cannot_be_moved_is_taken_away(self):
+        module = installer_module()
+        root = self.folder()
+        self.write(root, "there.txt", "as it was")
+        changes = module.Changes(root)
+        changes.backups = self.folder("backups")  # or the copy of the file would go to the user's own temp folder
+        with unittest.mock.patch.object(module.os, "replace", side_effect=PermissionError(13, "Access is denied")):
+            for rel in ("there.txt", "new.txt"):
+                with self.assertRaises(PermissionError):
+                    changes.write(rel, b"other")
+        self.assertEqual(files_of(root), {"there.txt": b"as it was"}, "no draft stays where the move failed")
+        self.assertEqual(changes.undo(), [])
+        self.assertEqual(files_of(root), {"there.txt": b"as it was"})
 
 
 class FreshProject(Case):
@@ -919,7 +1214,7 @@ class Settings(Case):
         "}\r\n"
     )
 
-    def settings(self, root):
+    def settings(self, root: Path) -> dict[str, Any]:
         return json.loads((root / SETTINGS).read_bytes().decode("utf-8-sig"))
 
     def test_own_settings_stay_and_keep_their_layout(self):
@@ -992,6 +1287,38 @@ class Settings(Case):
                 self.assertIn(str(KIT / "settings.json"), self.blocker(report, "settings-unreadable")["fix"])
                 self.assertEqual(files_of(root), before)
                 self.assertFalse((root / ".claude" / "hooks").exists())
+
+    def test_a_value_that_cannot_be_written_back_blocks(self):
+        """1E400 is JSON, and Python reads it as infinity, which no JSON writer writes: the file
+        would come back as one that Claude Code cannot read. NaN is no JSON at all, though Python
+        reads it, and Claude Code then reads nothing of the file, hooks that it holds included.
+        Half of a letter can be written in JSON, as \\ud800, and in no UTF-8 file."""
+        current = kit(SETTINGS).decode("utf-8")
+        for name, content in (
+            ("a number beyond what Python holds", '{\n  "limit": 1E400\n}\n'),
+            ("the same below zero", '{\n  "limit": -1E400\n}\n'),
+            ("a word that is no JSON", '{\n  "limit": NaN\n}\n'),
+            ("that word in settings that hold the kit's hooks already", current.replace("{", '{\n  "limit": NaN,', 1)),
+            ("half of a letter next to a letter outside ASCII", '{\n  "note": "\\ud800 é"\n}\n'),
+        ):
+            with self.subTest(name):
+                root = self.project()
+                self.write(root, SETTINGS, content)
+                before = files_of(root)
+                report = self.run_installer(root, expect=1)
+                self.assertEqual(report["outcome"], "blocked")
+                blocker = self.blocker(report, "settings-unreadable")
+                self.assertEqual(blocker["path"], SETTINGS)
+                self.assertIn(str(KIT / "settings.json"), blocker["fix"])
+                self.assertEqual(files_of(root), before)
+                self.assertFalse((root / ".claude" / "hooks").exists())
+        with self.subTest("settings that need no change are not written, so such a number is not in the way"):
+            root = self.project()
+            current = current.replace("{", '{\n  "limit": 1E400,', 1)
+            self.write(root, SETTINGS, current)
+            report = self.run_installer(root)
+            self.assertEqual(self.actions(report)[SETTINGS], "keep")
+            self.assertEqual((root / SETTINGS).read_bytes().decode("utf-8"), current)
 
     def test_byte_order_mark_and_letters_outside_ascii_are_kept(self):
         root = self.project()
@@ -1136,7 +1463,7 @@ class Blockers(Case):
             os.chmod(settings, stat.S_IREAD)
             self.addCleanup(os.chmod, settings, stat.S_IWRITE | stat.S_IREAD)
         else:
-            if os.geteuid() == 0:
+            if os.geteuid() == 0:  # Windows does not get here  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
                 self.skipTest("root may write everywhere")
             (root / ".claude" / "hooks").mkdir()
             os.chmod(root / ".claude", 0o555)
@@ -1151,7 +1478,7 @@ class Blockers(Case):
 
 
 class IgnoredByGit(Case):
-    def ignored(self, root, *paths):
+    def ignored(self, root: Path, *paths: str) -> list[str]:
         out = tool("git", "-C", str(root), "check-ignore", *paths, check=False)
         return sorted(line.strip() for line in out.splitlines() if line.strip())
 
@@ -1202,10 +1529,10 @@ class IgnoredByGit(Case):
         self.assertEqual((root / ".gitignore").read_bytes(), b"*.log\n")
 
     def test_rules_the_installer_cannot_rewrite_block_even_with_the_flag(self):
-        for name, prepare in (
-            ("a wider pattern", lambda root: self.write(root, ".gitignore", ".cl*\n")),
-            ("a rule outside the project's .gitignore", lambda root: self.write(root, ".git/info/exclude", ".claude/\n")),
-            ("a rule inside .claude", lambda root: self.write(root, ".claude/.gitignore", "*\n")),
+        for name, prepare in (  # a lambda takes no annotation  # pyright: ignore[reportUnknownVariableType]
+            ("a wider pattern", lambda root: self.write(root, ".gitignore", ".cl*\n")),  # a lambda takes no annotation  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+            ("a rule outside the project's .gitignore", lambda root: self.write(root, ".git/info/exclude", ".claude/\n")),  # a lambda takes no annotation  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+            ("a rule inside .claude", lambda root: self.write(root, ".claude/.gitignore", "*\n")),  # a lambda takes no annotation  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
         ):
             with self.subTest(name):
                 root = self.project()
@@ -1249,6 +1576,22 @@ class IgnoredByGit(Case):
         self.assertEqual(files_of(root), {".gitignore": rules})
         self.assertFalse((root / ".claude").exists())
 
+    @unittest.skipIf(WINDOWS, "on Windows a read-only file refuses the change in the first place")
+    def test_read_only_files_are_put_back_as_they_were(self):
+        """The way in is a move over the file, which no mode of the file refuses. The way back
+        must be the same: a copy into the file would fail, and leave the rewritten rule and the
+        merged settings in a project whose scripts are gone again."""
+        root = self.project()
+        files = {".gitignore": b".claude/\nsettings.json\n", SETTINGS: b'{\n  "model": "sonnet"\n}\n'}
+        for rel, content in files.items():
+            os.chmod(self.write(root, rel, content), 0o444)
+        report = self.run_installer(root, "--fix-gitignore", expect=1)
+        self.assertIn("Everything was put back", self.blocker(report, "check-failed")["message"])
+        self.assertEqual(report["problems"], [])
+        self.assertEqual(files_of(root), files)
+        for rel in files:
+            self.assertEqual(stat.S_IMODE(os.stat(root / rel).st_mode), 0o444, rel)
+
     def test_tracked_kit_in_an_ignored_folder_is_no_blocker(self):
         root = self.project()
         self.run_installer(root)
@@ -1261,17 +1604,17 @@ class IgnoredByGit(Case):
 
 @unittest.skipUnless(shutil.which("svn") and shutil.which("svnadmin"), "no svn and svnadmin here")
 class Subversion(Case):
-    def working_copy(self):
+    def working_copy(self) -> Path:
         base = self.folder("svn")
         tool("svnadmin", "create", str(base / "repo"))
         tool("svn", "checkout", "-q", "--non-interactive", (base / "repo").as_uri(), str(base / "wc"))
         return base / "wc"
 
-    def svn(self, root, *arguments):
+    def svn(self, root: Path, *arguments: str) -> str:
         return tool("svn", "--non-interactive", *arguments, cwd=root)
 
-    def status(self, root):
-        found = {}
+    def status(self, root: Path) -> dict[str, str]:
+        found: dict[str, str] = {}
         for line in self.svn(root, "status").splitlines():
             found[line[8:].strip().replace("\\", "/")] = line[0]
         return found
@@ -1325,7 +1668,7 @@ class InstalledBridge(Case):
     """The installed kit at work: the hook commands from the installed settings.json, run the way
     Claude Code runs them."""
 
-    def prepared(self):
+    def prepared(self) -> tuple[Path, Any, dict[str, list[str]]]:
         root = self.project()
         self.write(root, ".agents/skills/demo/SKILL.md", "---\nname: demo\ndescription: Demo.\n---\n\nBody.\n")
         report = self.run_installer(root)
@@ -1333,11 +1676,11 @@ class InstalledBridge(Case):
         commands = {event: [hook["command"] for group in groups for hook in group["hooks"]] for event, groups in settings["hooks"].items()}
         return root, report, commands
 
-    def hook(self, argv, root, event):
+    def hook(self, argv: list[str], root: Path, event: dict[str, Any]) -> tuple[int, str, str]:
         done = subprocess.run(argv, cwd=root, env=dict(ENV, CLAUDE_PROJECT_DIR=str(root)), input=json.dumps(event).encode(), capture_output=True, timeout=300)
         return done.returncode, done.stdout.decode("utf-8", "replace"), done.stderr.decode("utf-8", "replace")
 
-    def check_hooks(self, root, shell, commands):
+    def check_hooks(self, root: Path, shell: list[str], commands: dict[str, list[str]]) -> None:
         code, out, err = self.hook([*shell, commands["SessionStart"][0]], root, {"hook_event_name": "SessionStart"})
         self.assertEqual(code, 0, err)
         self.assertIn('"reloadSkills":true', out)
