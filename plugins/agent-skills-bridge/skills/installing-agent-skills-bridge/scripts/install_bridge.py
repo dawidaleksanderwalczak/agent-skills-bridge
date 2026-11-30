@@ -192,6 +192,7 @@ if sys.version_info < NEEDS:
 
 import argparse
 import copy
+import errno
 import hashlib
 import shutil
 import stat
@@ -220,6 +221,7 @@ SCRIPT_PS1 = ".claude/hooks/agent-skills-bridge.ps1"
 SKILLS = ".claude/skills"
 FOLDERS = (".claude", ".claude/hooks", SKILLS)
 
+DRAFT = ".installing"  # the ending of a file while it is written: see Changes.draft()
 EOL_RULE = b"*.sh text eol=lf"  # the line that keeps the shell script LF in every git checkout
 BRIDGE_MARK = "agent-skills-bridge."  # every hook command of the kit names one of its scripts
 IGNORE_FLAG = "--fix-gitignore"
@@ -234,6 +236,22 @@ TOOL_TIMEOUT = 60
 STATUS_TIMEOUT = 120
 # How long ending a program that did not answer may take, each step of it.
 STOP_TIMEOUT = 15
+
+
+def inside(folder, parent):
+    """True when a folder is the other one or lies in it. The file system is asked at every step
+    upwards, because a folder has more than one spelling: through a link, in another letter case,
+    with a prefix such as \\\\?\\, or by the name of a share."""
+    try:
+        folder = os.path.realpath(folder)
+    except (OSError, ValueError):  # no path at all: a name with a NUL in it
+        return False
+    while not same_folder(folder, parent):
+        above = os.path.dirname(folder)
+        if above == folder:
+            return False
+        folder = above
+    return True
 
 
 def lf(data):
@@ -444,6 +462,38 @@ class Changes:
         the temp folder included, in a place of its own, and only the real path leads there."""
         return None if self.backups is None else os.path.realpath(self.backups)
 
+    def draft(self, target, mode=0o600):
+        """A new, empty file next to the target. It is written and then moved over the target, so
+        that no reader ever sees half a file. Its name is made up and the file is created in one
+        step that fails where the name is taken: whatever the project holds next to the target, a
+        link under a likely name included, is neither followed nor replaced. The system makes of
+        the mode what it makes of it for any new file."""
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0) | getattr(os, "O_NOFOLLOW", 0)
+        for _ in range(100):
+            name = "%s.%s%s" % (target, os.urandom(4).hex(), DRAFT)
+            try:
+                os.close(os.open(name, flags, mode))
+            except FileExistsError:
+                continue
+            except PermissionError:
+                # Windows says this where a folder has the name, and also where the target's
+                # folder takes no new file. tempfile.mkstemp() does not tell the two apart: in an
+                # older Python it tries one name after another without end (checked with 3.11.9).
+                if os.path.isdir(name):
+                    continue
+                raise
+            return name
+        raise FileExistsError(errno.EEXIST, "No name is free for a draft of the file", str(target))
+
+    def drop(self, draft):
+        """Take away a draft that was not moved. It is this run's own file, read-only or not."""
+        if os.path.lexists(draft):
+            try:
+                os.chmod(draft, stat.S_IREAD | stat.S_IWRITE)
+                os.unlink(draft)
+            except OSError:
+                pass
+
     def write(self, rel, data):
         target = self.root / rel
         for folder in reversed([p for p in target.parents if self.root in p.parents]):
@@ -457,21 +507,18 @@ class Changes:
             copy_to = self.backups / rel
             copy_to.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(target, copy_to)
-        # Written next to the target and moved over it, so that no reader ever sees half a file.
-        draft = target.with_name(target.name + ".installing")
+        # The draft of a file that is there is its owner's alone until it has that file's mode.
+        # The draft of a new file is made as any new file is.
+        draft = self.draft(target) if existed else self.draft(target, 0o666)
         try:
-            draft.write_bytes(data)
+            with open(draft, "wb") as file:
+                file.write(data)
             if existed:
                 shutil.copymode(target, draft)
             self.written.append((rel, existed))
             os.replace(draft, target)
         finally:
-            if draft.exists():  # the move failed: the draft must not stay, read-only or not
-                try:
-                    os.chmod(draft, stat.S_IREAD | stat.S_IWRITE)
-                    draft.unlink()
-                except OSError:
-                    pass
+            self.drop(draft)
 
     def undo(self):
         """Put every file back. Returns what could not be put back."""
@@ -479,12 +526,21 @@ class Changes:
         for rel, existed in reversed(self.written):
             target = self.root / rel
             try:
-                if existed:
-                    before = (self.backups / rel).read_bytes()
-                    if not target.is_file() or target.read_bytes() != before:  # else the write never got there
-                        shutil.copy2(self.backups / rel, target)
-                elif target.exists():
-                    target.unlink()
+                if not existed:
+                    if target.exists():
+                        target.unlink()
+                    continue
+                kept = self.backups / rel
+                if target.is_file() and target.read_bytes() == kept.read_bytes():
+                    continue  # the write never got there
+                # The way back is the way in: a draft, moved over the target. A copy into the
+                # target would fail where the file is read-only, which the move never asked about.
+                draft = self.draft(target)
+                try:
+                    shutil.copy2(kept, draft)
+                    os.replace(draft, target)
+                finally:
+                    self.drop(draft)
             except OSError as error:
                 failed.append("%s: %s" % (rel, error.strerror or error))
         for folder in reversed(self.folders):
@@ -586,20 +642,58 @@ class Installer:
 
     # -- the project and its version control ---------------------------------------------------
 
+    def keep_out_of_path(self, folder):
+        """Take every folder that lies in the project out of this run's PATH, and with it the
+        working directory and every entry that is no absolute folder: whatever this run starts,
+        it starts in the project, so such an entry counts from there. git, svn and the shell are
+        found by PATH, and so is everything that they and the bridge's script start. None of that
+        may be a program that the project holds, also where PATH names a folder below the
+        project's top: the tools of a build, or a folder that the repository brought."""
+        entries = [entry.strip('"') for entry in os.environ.get("PATH", "").split(os.pathsep)]
+        kept = [entry for entry in entries if os.path.isabs(entry) and not same_folder(entry, os.getcwd()) and not inside(entry, folder)]
+        os.environ["PATH"] = os.pathsep.join(kept)
+
     def find_project(self):
         given = self.args.project
         start = Path(os.path.abspath(given)) if given else Path.cwd()
+        self.keep_out_of_path(start)
+        path = os.environ["PATH"]
+        if not given:
+            # git names the project then, and git is found by PATH. Every folder from here upwards
+            # that holds .git may be the one that it names, so git is looked for outside them all.
+            # Where that finds none, git itself lies in one of them, and only the nearest counts.
+            around = [folder for folder in (start, *start.parents) if os.path.lexists(folder / ".git")]
+            for folder in around:
+                self.keep_out_of_path(folder)
+            if around and not locate("git", start):
+                os.environ["PATH"] = path
+                self.keep_out_of_path(around[0])
         git = locate("git", start)
-        top = None
+        top = named = None
         if git:
             code, out, _ = run([git, "-C", str(start), "rev-parse", "--show-toplevel"], cwd=str(start))
             if code == 0 and out.strip():
-                top = Path(os.path.abspath(out.strip()))
+                # The answer counts where the folder that was asked about lies in it. A git that
+                # is built for another system spells a folder its own way, which leads nowhere.
+                named = os.path.abspath(os.path.join(str(start), out.strip()))
+                if inside(start, named):
+                    top = Path(named)
+        if top is not None:
+            os.environ["PATH"] = path  # the folders around the one that git named are no part of the project
         # Without --project, the project is the top folder of the git repository around the
         # working directory. A folder that was named is taken as it is.
         self.root = start if given or top is None else top
+        self.keep_out_of_path(self.root)
         self.report["project"] = str(self.root)
-        if given and top is not None and not os.path.samefile(top, self.root):
+        if named and top is None and not given:
+            self.block(
+                "top-folder-unknown",
+                "git names %.300s as the top folder of the repository around the working directory, and that is no "
+                "folder that the working directory lies in. A git that is built for another system spells a folder "
+                "its own way." % named,
+                "Run the installer again with --project and the project's top folder.",
+            )
+        if given and top is not None and not same_folder(top, self.root):
             self.note(
                 "%s is a folder inside the git repository %s. The kit works for Claude Code sessions that start in "
                 "the folder it is installed in. If sessions start in the top folder, install it there." % (self.root, top)
@@ -623,7 +717,7 @@ class Installer:
                     common = self.root / common
                 try:
                     linked = not os.path.samefile(lines[2], common)
-                except OSError:
+                except (OSError, ValueError):
                     linked = False
                 if linked:
                     self.note(
@@ -738,9 +832,13 @@ class Installer:
             doubles.extend(key for key in set(keys) if keys.count(key) > 1)
             return dict(items)
 
+        def no_number(name):
+            # Python reads NaN and Infinity where JSON has no such words, and Claude Code reads none.
+            raise ValueError("%s is no JSON" % name)
+
         try:
-            settings = json.loads(text, object_pairs_hook=pairs) if text.strip() else {}
-        except ValueError as error:
+            settings = json.loads(text, object_pairs_hook=pairs, parse_constant=no_number) if text.strip() else {}
+        except (ValueError, RecursionError) as error:
             self.block(
                 "settings-unreadable",
                 ".claude/settings.json is not valid JSON (%s), so the installer does not edit it." % error,
@@ -784,13 +882,27 @@ class Installer:
         end = newline if text.endswith("\n") or not text.strip() else ""
 
         def dump(value):
-            body = json.dumps(value, indent=indent, ensure_ascii=text.isascii())
+            body = json.dumps(value, indent=indent, ensure_ascii=text.isascii(), allow_nan=False)
             return ("\ufeff" if bom else "") + body.replace("\n", newline) + end
 
+        try:
+            as_it_is, with_hooks = dump(settings), dump(merged).encode("utf-8")
+        except (ValueError, RecursionError) as error:
+            # A number such as 1E400 is JSON, and Python reads it as infinity, which no JSON writer
+            # writes: the file would come back as one that Claude Code cannot read. Half of a
+            # letter, written as \ud800, is read too, and no UTF-8 file holds it.
+            self.block(
+                "settings-unreadable",
+                ".claude/settings.json holds a value that cannot be written back as it is (%s), so the installer does "
+                "not edit it." % error,
+                manual,
+                path=rel,
+            )
+            return
         why = "added the kit's hook entries next to the settings that were there"
-        if text.strip() and dump(settings) != ("\ufeff" if bom else "") + text:
+        if text.strip() and as_it_is != ("\ufeff" if bom else "") + text:
             why += "; the file's layout changed too, because it was not laid out the way a JSON writer does it"
-        self.step(rel, "merge", why, dump(merged).encode("utf-8"))
+        self.step(rel, "merge", why, with_hooks)
 
     def plan_git_files(self):
         for asset, rel in (GITATTRIBUTES, ANCHOR):
@@ -861,7 +973,7 @@ class Installer:
         for source, number, rule in rules:
             try:
                 same = not os.path.isabs(source) and os.path.samefile(self.top / source, target)
-            except OSError:
+            except (OSError, ValueError):
                 same = False
             if not same or rule not in WHOLE_FOLDER_RULES or number > len(lines) or lines[number - 1].strip() != rule.encode():
                 return None
@@ -1012,6 +1124,21 @@ class Installer:
             return "powershell", str(system)
         return "powershell", locate("powershell", self.root) or locate("pwsh", self.root)
 
+    def environment(self):
+        """The environment for the bridge's script: without ASB_CMD, which would make the run a
+        hook's, and with a PATH that names absolute folders only, and none that is the working
+        directory or lies in the project. The script finds git, svn and every tool it starts by
+        PATH, and the project is input."""
+        environment = {key: value for key, value in os.environ.items() if key != "ASB_CMD"}
+        folders = [folder.strip('"') for folder in os.environ.get("PATH", "").split(os.pathsep)]
+        kept = [folder for folder in folders if os.path.isabs(folder) and not same_folder(folder, os.getcwd()) and not inside(folder, self.root)]
+        if not kept:
+            # An empty PATH is no PATH to a shell: sh looks into the working directory then, which
+            # is the project. The system's own folders stand in for it.
+            kept = [os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")] if WINDOWS else ["/usr/bin", "/bin"]
+        environment["PATH"] = os.pathsep.join(kept)
+        return environment
+
     def run_status(self):
         kind, program = self.hook_shell()
         if not program:
@@ -1021,8 +1148,7 @@ class Installer:
             argv = [program, (self.root / SCRIPT).as_posix(), "status"]
         else:
             argv = [program, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(self.root / SCRIPT_PS1), "status"]
-        env = {key: value for key, value in os.environ.items() if key != "ASB_CMD"}  # ASB_CMD would make it a hook run
-        code, out, err = run(argv, cwd=str(self.root), timeout=STATUS_TIMEOUT, env=env)
+        code, out, err = run(argv, cwd=str(self.root), timeout=STATUS_TIMEOUT, env=self.environment())
         lines = [line.rstrip() for line in out.splitlines() if line.strip()]
         self.report["status_shell"] = program
         self.report["status"] = lines
@@ -1070,6 +1196,8 @@ class Installer:
         if self.report["blockers"]:
             return self.finish("blocked", EXIT_BLOCKED)
         self.find_project()
+        if self.report["blockers"]:
+            return self.finish("blocked", EXIT_BLOCKED)
         self.detect_vcs()
         self.check_folders()
         if not self.report["blockers"]:

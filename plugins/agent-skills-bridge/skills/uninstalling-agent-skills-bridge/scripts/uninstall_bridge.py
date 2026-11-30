@@ -200,6 +200,7 @@ if sys.version_info < NEEDS:
 # -- from here on, Python 3.11 or newer -----------------------------------------------------------
 
 import argparse
+import errno
 import shutil
 import stat
 import tempfile
@@ -240,6 +241,7 @@ ANCHOR = ".claude/skills/.gitignore"
 # scripts take the folder two levels above their own for the project, so the script must lie in a
 # folder of .claude. It is not .claude/hooks: there the hooks of a running session would find it.
 WORKSHOP = ".claude/agent-skills-bridge-uninstall"
+DRAFT = ".uninstalling"  # the ending of a file while it is written: see Changes.draft()
 
 BRIDGE_MARK = "agent-skills-bridge."  # every hook command of the kit names one of its scripts
 # The first line of the .gitignore that the bridge writes into each copy. By this line the bridge
@@ -266,12 +268,19 @@ LOCK_LIFE = 120
 
 
 def inside(folder, parent):
-    """True when a folder is the other one or lies in it, as the file system knows the two."""
+    """True when a folder is the other one or lies in it. The file system is asked at every step
+    upwards, because a folder has more than one spelling: through a link, in another letter case,
+    with a prefix such as \\\\?\\, or by the name of a share."""
     try:
-        folder, parent = os.path.normcase(os.path.realpath(folder)), os.path.normcase(os.path.realpath(parent))
-        return os.path.commonpath([folder, parent]) == parent
-    except (OSError, ValueError):  # two drives have nothing in common
+        folder = os.path.realpath(folder)
+    except (OSError, ValueError):  # no path at all: a name with a NUL in it
         return False
+    while not same_folder(folder, parent):
+        above = os.path.dirname(folder)
+        if above == folder:
+            return False
+        folder = above
+    return True
 
 
 def remove_folder(path):
@@ -517,14 +526,28 @@ class Changes:
         copy_to.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(self.root / rel, copy_to)
 
-    def draft(self, target):
+    def draft(self, target, mode=0o600):
         """A new, empty file next to the target. It is written and then moved over the target, so
         that no reader ever sees half a file. Its name is made up and the file is created in one
         step that fails where the name is taken: whatever the project holds next to the target, a
-        link under a likely name included, is neither followed nor replaced."""
-        handle, name = tempfile.mkstemp(prefix=target.name + ".", suffix=".uninstalling", dir=str(target.parent))
-        os.close(handle)
-        return name
+        link under a likely name included, is neither followed nor replaced. The system makes of
+        the mode what it makes of it for any new file."""
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0) | getattr(os, "O_NOFOLLOW", 0)
+        for _ in range(100):
+            name = "%s.%s%s" % (target, os.urandom(4).hex(), DRAFT)
+            try:
+                os.close(os.open(name, flags, mode))
+            except FileExistsError:
+                continue
+            except PermissionError:
+                # Windows says this where a folder has the name, and also where the target's
+                # folder takes no new file. tempfile.mkstemp() does not tell the two apart: in an
+                # older Python it tries one name after another without end (checked with 3.11.9).
+                if os.path.isdir(name):
+                    continue
+                raise
+            return name
+        raise FileExistsError(errno.EEXIST, "No name is free for a draft of the file", str(target))
 
     def drop(self, draft):
         """Take away a draft that was not moved. It is this run's own file, read-only or not."""
@@ -714,25 +737,59 @@ class Uninstaller:
 
     # -- the project and its version control ---------------------------------------------------
 
+    def keep_out_of_path(self, folder):
+        """Take every folder that lies in the project out of this run's PATH, and with it the
+        working directory and every entry that is no absolute folder: whatever this run starts,
+        it starts in the project, so such an entry counts from there. git, svn and the shell are
+        found by PATH, and so is everything that they and the bridge's script start. None of that
+        may be a program that the project holds, also where PATH names a folder below the
+        project's top: the tools of a build, or a folder that the repository brought."""
+        entries = [entry.strip('"') for entry in os.environ.get("PATH", "").split(os.pathsep)]
+        kept = [entry for entry in entries if os.path.isabs(entry) and not same_folder(entry, os.getcwd()) and not inside(entry, folder)]
+        os.environ["PATH"] = os.pathsep.join(kept)
+
     def find_project(self):
         given = self.args.project
         start = Path(os.path.abspath(given)) if given else Path.cwd()
+        self.keep_out_of_path(start)
+        path = os.environ["PATH"]
+        if not given:
+            # git names the project then, and git is found by PATH. Every folder from here upwards
+            # that holds .git may be the one that it names, so git is looked for outside them all.
+            # Where that finds none, git itself lies in one of them, and only the nearest counts.
+            around = [folder for folder in (start, *start.parents) if os.path.lexists(folder / ".git")]
+            for folder in around:
+                self.keep_out_of_path(folder)
+            if around and not locate("git", start):
+                os.environ["PATH"] = path
+                self.keep_out_of_path(around[0])
         git = locate("git", start)
-        top = None
+        top = named = None
         if git:
             code, out, _ = run([git, "-C", str(start), "rev-parse", "--show-toplevel"], cwd=str(start))
             if code == 0 and out.strip():
-                top = Path(os.path.abspath(out.strip()))
+                # The answer counts where the folder that was asked about lies in it. A git that
+                # is built for another system spells a folder its own way, which leads nowhere.
+                named = os.path.abspath(os.path.join(str(start), out.strip()))
+                if inside(start, named):
+                    top = Path(named)
+        if top is not None:
+            os.environ["PATH"] = path  # the folders around the one that git named are no part of the project
         # Without --project, the project is the top folder of the git repository around the
         # working directory. A folder that was named is taken as it is.
         self.root = start if given or top is None else top
+        self.keep_out_of_path(self.root)
         self.report["project"] = str(self.root)
-        if given and top is not None:
-            try:
-                if not os.path.samefile(top, self.root):
-                    self.above = top
-            except OSError:
-                pass  # a git that is built for another system spells the folder its own way
+        if named and top is None and not given:
+            self.block(
+                "top-folder-unknown",
+                "git names %.300s as the top folder of the repository around the working directory, and that is no "
+                "folder that the working directory lies in. A git that is built for another system spells a folder "
+                "its own way." % named,
+                "Run the uninstaller again with --project and the project's top folder.",
+            )
+        if given and top is not None and not same_folder(top, self.root):
+            self.above = top
 
     def detect_vcs(self):
         root = str(self.root)
@@ -748,7 +805,7 @@ class Uninstaller:
                     common = self.root / common
                 try:
                     self.linked = not os.path.samefile(lines[1], common)
-                except OSError:
+                except (OSError, ValueError):
                     self.linked = False
             elif has_git_folder:
                 self.is_git = True
@@ -896,16 +953,17 @@ class Uninstaller:
             return ("\ufeff" if bom else "") + body.replace("\n", newline) + end
 
         try:
-            as_it_is, without = dump(settings), dump(stripped)
+            as_it_is, without = dump(settings), dump(stripped).encode("utf-8")
         except (ValueError, RecursionError) as error:
             # A number such as 1E400 is JSON, and Python reads it as infinity, which no JSON writer
-            # writes: the file would come back as one that Claude Code cannot read.
-            self.block("settings-unreadable", unreadable % ("holds a number that cannot be written back as it is (%s)" % error), manual, path=rel)
+            # writes: the file would come back as one that Claude Code cannot read. Half of a
+            # letter, written as \ud800, is read too, and no UTF-8 file holds it.
+            self.block("settings-unreadable", unreadable % ("holds a value that cannot be written back as it is (%s)" % error), manual, path=rel)
             return
         why = "took out the bridge's %s; the other settings stay" % entries
         if as_it_is != ("\ufeff" if bom else "") + text:
             why += "; the file's layout changed too, because it was not laid out the way a JSON writer does it"
-        self.step(rel, "edit", why, without.encode("utf-8"))
+        self.step(rel, "edit", why, without)
 
     def plan_kit_files(self):
         for rel, what in KIT_FILES:
@@ -1177,7 +1235,7 @@ class Uninstaller:
         running find no script, and do nothing."""
         for entry in self.plan:
             if entry.get("stray"):
-                shutil.rmtree(self.root / entry["path"], ignore_errors=True)
+                remove_folder(self.root / entry["path"])  # a run of the uninstaller made it, and was stopped
         self.changes = Changes(self.root)
         try:
             for entry in self.changing():
@@ -1194,9 +1252,9 @@ class Uninstaller:
         wrong = []
         for entry in self.changing():
             target = self.root / entry["path"]
-            if entry["data"] is None and (target.exists() or is_link(target)):
+            if entry["data"] is None and os.path.lexists(target):
                 wrong.append("%s is still there." % entry["path"])
-            elif entry["data"] is not None and self.read(entry["path"]) != entry["data"]:
+            elif entry["data"] is not None and self.read(entry["path"], quiet=True) != entry["data"]:
                 wrong.append("%s does not hold what was written." % entry["path"])
         if wrong:
             self.give_up("check-failed", "The files were changed, but a check of them failed: %s" % " ".join(wrong), "Repair what the message names, then run the uninstaller again.")
@@ -1235,14 +1293,17 @@ class Uninstaller:
 
     def environment(self):
         """The environment for the bridge's script: without ASB_CMD, which would make the run a
-        hook's, and with a PATH that names absolute folders only and neither the project nor the
-        working directory. The script finds git and svn by PATH, and the project is input."""
+        hook's, and with a PATH that names absolute folders only, and none that is the working
+        directory or lies in the project. The script finds git, svn and every tool it starts by
+        PATH, and the project is input."""
         environment = {key: value for key, value in os.environ.items() if key != "ASB_CMD"}
-        avoided = (os.getcwd(), str(self.root))
         folders = [folder.strip('"') for folder in os.environ.get("PATH", "").split(os.pathsep)]
-        environment["PATH"] = os.pathsep.join(
-            folder for folder in folders if os.path.isabs(folder) and not any(same_folder(folder, input_folder) for input_folder in avoided)
-        )
+        kept = [folder for folder in folders if os.path.isabs(folder) and not same_folder(folder, os.getcwd()) and not inside(folder, self.root)]
+        if not kept:
+            # An empty PATH is no PATH to a shell: sh looks into the working directory then, which
+            # is the project. The system's own folders stand in for it.
+            kept = [os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")] if WINDOWS else ["/usr/bin", "/bin"]
+        environment["PATH"] = os.pathsep.join(kept)
         return environment
 
     def clean(self):
@@ -1269,18 +1330,34 @@ class Uninstaller:
         except OSError as error:
             code, out, err = None, "", "the bridge's script could not be put into %s: %s" % (WORKSHOP, error.strerror or error)
         finally:
-            shutil.rmtree(workshop, ignore_errors=True)
+            if os.path.isdir(workshop) and not is_link(workshop):
+                remove_folder(workshop)
         self.report["clean_shell"] = program
         self.report["clean"] = [line.rstrip() for line in out.splitlines() if line.strip()]
+        put_back = (
+            " The kit's files and hook entries were put back as they were. Copies that the command had deleted by then are gone: "
+            "where the bridge is installed, the next session makes them again."
+        )
+        wait = "Where the message names a file that is open, close it. Where it says that a sync is running or that git is at work, wait until that is done. Then run the uninstaller again."
         if code != 0:
-            self.give_up(
-                "clean-failed",
-                "The bridge's clean command did not delete its copies: %s." % (" ".join(err.split()).rstrip(".") or "exit code %s" % code),
-                "Where the message names a file that is open, close it. Where it says that a sync is running or that git is at work, "
-                "wait until that is done. Then run the uninstaller again.",
-                " Everything else was put back as it was. Where the bridge is installed, the copies that the command had deleted by then "
-                "come back with the next session.",
-            )
+            self.give_up("clean-failed", "The bridge's clean command did not delete its copies: %s." % (" ".join(err.split()).rstrip(".") or "exit code %s" % code), wait, put_back)
+        records = self.root / RECORDS
+        if os.path.lexists(records):
+            # The command found no copy on record and left its record folder where it was. It does
+            # so while a lock lies in it, whoever made the lock: a sync that is at work this
+            # moment, or one that was killed. The bridge's own rule tells the two apart.
+            try:
+                age = time.time() - os.lstat(records / "lock").st_mtime
+            except OSError:
+                age = LOCK_LIFE  # no lock: what is left is nobody's
+            if age < LOCK_LIFE:
+                self.give_up(
+                    "clean-failed",
+                    "A sync of the bridge seems to be at work: its lock in %s is %d seconds old, so the bridge's clean command left the records as they are." % (RECORDS, max(age, 0)),
+                    "Wait two minutes, then run the uninstaller again: a lock of that age is the lock of a run that was killed, and goes with the records.",
+                    put_back,
+                )
+            remove_folder(records)  # what a run that was killed left behind
         # What the bridge left alone because it is no longer its copy is for the user to know.
         for line in self.report["clean"]:
             said = line.partition("agent-skills bridge: ")[2]
@@ -1288,14 +1365,6 @@ class Uninstaller:
                 self.note("The bridge's clean command says: " + " ".join(said.split()))
 
     # -- svn, and the folders that are empty now -------------------------------------------------------
-
-    def svn_ask(self, *arguments):
-        code, out, err = run([self.svn, "--non-interactive", *arguments], cwd=str(self.root))
-        return code, out, err.strip()
-
-    def versioned(self, rel):
-        """True when svn knows the path, also where the file is gone from the disk."""
-        return self.svn is not None and self.svn_ask("info", rel)[0] == 0
 
     def svn_do(self, *arguments):
         """Take a step in svn, or name it in a dry run. False when svn refused."""
@@ -1314,59 +1383,108 @@ class Uninstaller:
         self.swept = True
         dry = self.args.dry_run
         files = [entry["path"] for entry in self.changing() if entry["data"] is None]
-        folders = [entry for entry in self.plan if entry.get("folder")]
+        planned = {entry["path"]: entry for entry in self.plan if entry.get("folder")}
+        view = self.svn_view()  # asked again: the files are gone from the disk now, and svn still knows them
         if self.is_svn and not self.svn:
-            if files or folders:
+            if files or planned:
+                reason = "svn does not answer for it (%s)" % self.svn_silent if self.svn_silent else "no svn is on PATH"
                 missing = (
-                    "This is an svn working copy, but no svn is on PATH. Tell svn about the removal yourself: `svn delete` for each "
-                    "file of the kit that svn knows, and `svn propdel svn:ignore .claude/skills`. The folders stay until then."
+                    "This is an svn working copy, but %s. Tell svn about the removal yourself: `svn delete` for each file of the kit "
+                    "that svn knows, and `svn propdel svn:ignore .claude/skills`. Without that, the next `svn update` brings the files "
+                    "back. The folders stay until then." % reason
                 )
                 if dry:
                     self.note(missing)
                 else:
                     self.problem(missing)
-            for entry in folders:
-                entry.update(action="keep", why="svn could not be asked whether it knows the folder")
+            for entry in planned.values():
+                if entry["action"] == "delete":
+                    entry.update(action="keep", why="svn could not be asked what it knows in the folder")
             return
         refused = False  # svn refused a step: the report names it as a problem, and no further step is taken
-        if self.svn:
-            known = [rel for rel in files if self.versioned(rel)]
-            refused = bool(known) and not self.svn_do("delete", "--force", "--", *known)
-        for entry in folders:
-            rel = entry["path"]
+        known = [rel for rel in files if view.get(rel, ("delete",))[0] != "delete"]
+        if known:
+            refused = not self.svn_do("delete", "--force", "--", *known)
+            if not refused:
+                for rel in known:
+                    view[rel] = ("delete", view[rel][1])
+        # The installer schedules .claude/settings.json where svn does not know the file. Where the
+        # file stays, with the project's own settings in it, and was never committed, svn forgets
+        # it again: whether it belongs in the repository is the project's to decide, as before.
+        edited = any(entry["path"] == SETTINGS[0] and entry["action"] == "edit" for entry in self.plan)
+        if edited and not refused and view.get(SETTINGS[0], ("",))[0] == "add":
+            refused = not self.svn_do("revert", "--", SETTINGS[0])
+            if not refused:
+                view.pop(SETTINGS[0])
+        for rel in (HOOKS, SKILLS, CLAUDE):
+            entry = planned.get(rel)
             folder = self.root / rel
             if refused:
-                entry.update(action="keep", why="svn refused a step before it, so the folder is as it was")
+                if entry is not None and entry["action"] == "delete":
+                    entry.update(action="keep", why="svn refused a step before it, so the folder is as it was")
                 continue
-            if not dry:
-                try:
-                    left = sorted(os.listdir(folder))
-                except OSError:
-                    continue  # gone already
-                if left:
+            if dry:  # what the plan foresees, as steps of svn
+                if entry is not None and entry["action"] == "delete":
+                    if rel in view:
+                        self.svn_do("delete", "--force", "--", rel)
+                        self.svn_forgets(view, rel)
+                elif self.added_for_the_kit(rel, view):
+                    self.svn_do("revert", "--depth", "empty", "--", rel)
+                    view.pop(rel)
+                continue
+            if is_link(folder) or not os.path.isdir(folder):
+                continue
+            try:
+                left = sorted(os.listdir(folder))
+            except OSError:
+                continue
+            if left:
+                if entry is not None and entry["action"] == "delete":
                     more = "" if len(left) <= 4 else " and %d more" % (len(left) - 4)
                     entry.update(action="keep", why="it still holds %s%s" % (", ".join(left[:4]), more))
-                    continue
-            if self.versioned(rel):
+                if self.added_for_the_kit(rel, view):
+                    refused = not self.svn_do("revert", "--depth", "empty", "--", rel)
+                    if not refused:
+                        view.pop(rel)
+                continue
+            if entry is None:
+                if not self.held.get(rel):
+                    continue  # it was empty before, and nothing says whose it is
+                # The plan did not see it coming: the bridge's clean command took more away than the
+                # folders that carried the mark of a copy.
+                entry = {"path": rel, "action": "delete", "why": "empty now that the bridge is gone", "data": None, "folder": True}
+                self.plan.append(entry)
+            more = self.svn_knows_more(rel, view)
+            if more:
+                entry.update(action="keep", why=more)
+            elif rel in view:
                 refused = not self.svn_do("delete", "--force", "--", rel)
                 if refused:
                     entry.update(action="keep", why="svn refused to delete it")
-            elif not dry:
+                else:
+                    entry.update(action="delete")
+                    self.svn_forgets(view, rel)
+            else:
                 try:
                     folder.rmdir()
+                    entry.update(action="delete")
                 except OSError as error:
                     entry.update(action="keep", why="could not be deleted: %s" % (error.strerror or error))
         if self.svn and not refused:
-            self.svn_ignore(folders)
+            self.svn_ignore(view)
 
-    def svn_ignore(self, folders):
+    def svn_forgets(self, view, rel):
+        """Mark a folder, and all that svn knows in it, as scheduled to go."""
+        for path in view:
+            if path == rel or path.startswith(rel + "/"):
+                view[path] = ("delete", view[path][1])
+
+    def svn_ignore(self, view):
         """Where .claude/skills stays in svn, its svn:ignore loses the rule that the bridge needed.
         A value with rules of the project's own next to it is left as it is, and named."""
-        if any(entry["path"] == SKILLS and entry["action"] == "delete" for entry in folders):
-            return  # the folder goes, and its properties with it
-        if is_link(self.root / SKILLS) or not (self.root / SKILLS).is_dir():
-            return
-        rules = self.svn_ignores() or []
+        if view.get(SKILLS, ("delete",))[0] == "delete":
+            return  # svn does not know the folder, or the folder goes and its properties with it
+        rules = self.svn_ignores()
         if rules == ["*"]:
             self.svn_do("propdel", "svn:ignore", SKILLS)
         elif "*" in rules:
@@ -1382,19 +1500,23 @@ class Uninstaller:
         """What is still there of the bridge after the removal, as a list of findings."""
         wrong = []
         for rel in SETTINGS:
-            raw = self.read(rel)
+            raw = self.read(rel, quiet=True)
             try:
                 if raw is not None and strip_hooks(json.loads(raw.decode("utf-8-sig")))[1]:
                     wrong.append("%s still holds a hook entry of the bridge." % rel)
-            except ValueError:
+            except (ValueError, RecursionError):
                 pass  # a file that cannot be read was a blocker, or does not name the bridge
-        for rel in [rel for rel, _ in KIT_FILES] + [WORKSHOP]:
-            if (self.root / rel).exists() or is_link(self.root / rel):
+        # What the plan took for the kit's must be gone. What it left alone and said so, a folder
+        # under the name of one of the kit's files, is no finding here.
+        for rel, _ in KIT_FILES:
+            if is_link(self.root / rel) or os.path.isfile(self.root / rel):
                 wrong.append("%s is still there." % rel)
-        if self.planned("clean") and (self.root / RECORDS).exists():
+        if os.path.isdir(self.root / WORKSHOP) and not is_link(self.root / WORKSHOP):
+            wrong.append("%s, where the bridge's script lay for its one run, could not be deleted." % WORKSHOP)
+        if self.planned("clean") and os.path.lexists(self.root / RECORDS):
             wrong.append(
-                "The bridge's records in %s are there again: a hook of a session that was running may have made the copies anew "
-                "while the bridge was removed. Run the uninstaller again." % RECORDS
+                "The bridge's records in %s are still there, or there again: a file in them is open in a program, or a hook of a "
+                "session that was running made the copies anew while the bridge was removed. Run the uninstaller again." % RECORDS
             )
         return wrong
 
@@ -1461,7 +1583,7 @@ class Uninstaller:
             )
         skills = self.root / ".agents" / "skills"
         try:
-            there = skills.is_dir() and any((entry / "SKILL.md").is_file() for entry in skills.iterdir())
+            there = any(os.path.isfile(skills / name / "SKILL.md") for name in os.listdir(skills))
         except OSError:
             there = False
         if there:
@@ -1475,6 +1597,9 @@ class Uninstaller:
     def uninstall(self):
         self.find_project()
         self.detect_vcs()
+        self.check_readable()
+        if self.report["blockers"]:
+            return self.finish("blocked", EXIT_BLOCKED)
         for rel in SETTINGS:
             self.plan_settings(rel)
         self.plan_kit_files()
@@ -1553,7 +1678,7 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="report what would be removed, and change nothing")
     parser.add_argument(RESTORE_FLAG, action="store_true", help="where the installer rewrote the rule in the project's .gitignore that ignored the whole .claude folder, put that rule back; only after the user agreed")
     args = parser.parse_args()
-    if args.project is not None and not Path(args.project).is_dir():
+    if args.project is not None and not os.path.isdir(args.project):
         hint = ""
         git_bash = re.fullmatch(r"/([A-Za-z])(/.*)?", args.project) if WINDOWS else None
         if '"' in args.project:

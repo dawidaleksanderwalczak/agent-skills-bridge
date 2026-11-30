@@ -75,9 +75,12 @@ line `.claude/`. That is the user's decision: git then ignores what is new in `.
 files included.
 
 **svn.** Delete the kit's files with `svn delete` in place of a plain delete, and the folders that
-are empty with it too. Where `.claude/skills` stays, because skills of the project's own live in
-it, take the bridge's rule out of its ignore list: `svn propdel svn:ignore .claude/skills` if the
-value is `*` alone, `svn propedit svn:ignore .claude/skills` if it holds other rules too.
+are empty with it too. A folder can look empty and hold more in the repository, where the working
+copy was checked out in part: `svn info -R <folder>` lists what svn knows in it, and a folder in
+which that is more than the kit stays. Where `.claude/skills` stays, because skills of the
+project's own live in it, take the bridge's rule out of its ignore list:
+`svn propdel svn:ignore .claude/skills` if the value is `*` alone,
+`svn propedit svn:ignore .claude/skills` if it holds other rules too.
 
 ## 5. Other checkouts
 

@@ -1,6 +1,6 @@
 # Installing the kit by hand
 
-The [installer skill](../README.md#install) does all of this, and checks more than
+The [installer skill](../README.md#how-to-install-the-bridge) does all of this, and checks more than
 a person would. Use this page on a machine without Python 3.11 or newer. Where an older Python
 starts the installer, its report says `python too old` and names this page.
 
@@ -54,8 +54,7 @@ describes every case in its sections "Adopt it in a git repository", "Adopt it n
    git commit -m "Add agent-skills-bridge $(git -C "$kit" rev-parse --short HEAD)"
    ```
 
-4. Put your skills in `.agents/skills/<name>/SKILL.md` if they aren't there yet, commit them, and
-   [check that it works](../README.md#use).
+4. Put your skills in `.agents/skills/<name>/SKILL.md` if they aren't there yet, and commit them.
 
 ## svn
 
@@ -91,6 +90,6 @@ bridge's entries in yours, and copy any command string that changed.
 
 ## Remove by hand
 
-The [uninstaller skill](../README.md#uninstall) does the removal. Without Python, follow
+The [uninstaller skill](../README.md#how-to-uninstall-the-bridge) does the removal. Without Python, follow
 [removing-by-hand.md](../plugins/agent-skills-bridge/skills/uninstalling-agent-skills-bridge/references/removing-by-hand.md):
 it comes with that skill, and has the steps for git and for svn.

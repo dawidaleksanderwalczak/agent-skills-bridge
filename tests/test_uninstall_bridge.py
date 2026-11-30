@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -55,7 +56,7 @@ def tearDownModule():
     base.tearDownModule()
 
 
-def uninstall(*flags, cwd=None, python=None, env=None, script=None):
+def uninstall(*flags, cwd=None, python=None, env=None, script=None, timeout=300):
     """Run the uninstaller the way the skill says. Returns (exit code, report, stderr)."""
     done = subprocess.run(
         [python or sys.executable, "-I", "-S", str(script or UNINSTALLER), *flags],
@@ -63,7 +64,7 @@ def uninstall(*flags, cwd=None, python=None, env=None, script=None):
         env=env or base.ENV,
         stdin=subprocess.DEVNULL,
         capture_output=True,
-        timeout=300,
+        timeout=timeout,
     )
     out = done.stdout.decode("utf-8")
     return done.returncode, json.loads(out) if out.strip() else None, done.stderr.decode("utf-8", "replace")
@@ -294,13 +295,16 @@ class SkillFolder(unittest.TestCase):
 
     def test_code_shared_with_the_installer_is_the_same(self):
         """Each skill's script is one file that stands alone, so the two hold the same code for
-        finding a Python, finding and running a program, and printing the report. The installer's
-        tests try that code out. This test holds the uninstaller to it."""
+        finding a Python, finding and running a program, keeping the project's folders out of
+        PATH, and printing the report. The installer's tests try that code out. This test holds
+        the uninstaller to it."""
         mine, theirs = code_of(UNINSTALLER), code_of(base.INSTALLER)
-        shared = ("named_project", "same_folder", "pythons_on_path", "version_of", "lf", "is_link", "locate", "Job", "run", "stop", "render", "Arguments")
+        shared = ("named_project", "same_folder", "pythons_on_path", "version_of", "inside", "lf", "is_link", "locate", "Job", "run", "stop", "render", "Arguments", "Changes.draft", "Changes.drop")
         for name in shared:
             self.assertEqual(mine[name], theirs[name], name)
-        self.assertEqual(mine["Uninstaller.hook_shell"], theirs["Installer.hook_shell"], "the shell that Claude Code runs the hooks in")
+        # The shell that Claude Code runs the hooks in, and the PATH for what is started.
+        for name in ("hook_shell", "keep_out_of_path", "environment"):
+            self.assertEqual(mine["Uninstaller." + name], theirs["Installer." + name], name)
 
     def test_the_bridge_and_the_page_by_hand_are_where_the_uninstaller_looks(self):
         module = uninstaller_module()
@@ -735,6 +739,36 @@ class Leftovers(Case):
             self.assertFalse((root / target).exists(), target)
         self.assertTrue((root / stays).is_dir())
 
+    def test_a_copy_that_is_a_link_is_unlinked_and_its_folder_goes_all_the_same(self):
+        """The records name the folder, and a link has taken its place. The bridge's clean unlinks
+        it, which the plan did not count on: the plan goes by the mark in a folder. The folders
+        that are empty after that must not stay behind for a second run to call nobody's."""
+        root, before = self.bridged()
+        elsewhere = self.write(root.parent, "elsewhere/SKILL.md", "kept").parent
+        remove(root / COPY)
+        if WINDOWS:
+            tool("cmd", "/c", "mklink", "/J", str(root / COPY), str(elsewhere))
+        else:
+            os.symlink(elsewhere, root / COPY, target_is_directory=True)
+        self.addCleanup(lambda: os.path.lexists(root / COPY) and (os.rmdir(root / COPY) if WINDOWS else os.unlink(root / COPY)))
+        report = self.run_uninstaller(root)
+        self.assertEqual(report["outcome"], "uninstalled")
+        self.assertFalse(os.path.lexists(root / COPY))
+        self.assertEqual((elsewhere / "SKILL.md").read_text(encoding="utf-8"), "kept", "what the link led to is untouched")
+        self.assertEqual([entry["action"] for entry in report["files"] if entry["path"] in (".claude/skills", ".claude")], ["clean", "delete", "delete"])
+        self.assertFalse((root / ".claude").exists())
+        self.assertEqual(files_of(root), before)
+
+    def test_a_folder_under_the_name_of_a_kit_file_is_left_and_is_no_finding(self):
+        root, _ = self.bridged()
+        (root / DOC).unlink()
+        self.write(root, DOC + "/notes.txt", "a folder where the kit's page was")
+        report = self.run_uninstaller(root)
+        self.assertEqual(report["outcome"], "uninstalled", "what the plan left alone and said so is not a failure of the removal")
+        self.notes(report, "is a folder, not the kit's file")
+        self.assertTrue((root / DOC / "notes.txt").is_file())
+        self.assertFalse((root / SH).exists())
+
     def test_a_marked_folder_that_no_record_names_stays_and_is_named(self):
         root, _ = self.bridged()
         remove(root / RECORDS)
@@ -778,23 +812,69 @@ class ProjectIsInput(Case):
         self.assertEqual(files_of(root), before)
 
     def test_programs_in_the_project_are_not_started_however_path_names_it(self):
-        """The bridge asks git about a copy that holds a file which it did not put there. A git
-        that lies in the project must not be the one that answers."""
-        root, _ = self.bridged()
-        self.git(root, "add", "-A")
-        self.git(root, "commit", "-q", "-m", "kit")
-        marker = root.parent / "ran"
-        self.write(root, COPY + "/extra.txt", "not the bridge's")
-        for name in ("git", "svn", "rm", "find"):
-            planted = self.write(root, name, "#!/bin/sh\n: > '%s'\n" % marker.as_posix())
-            os.chmod(planted, 0o755)
-            self.write(root, name + ".cmd", '@echo ran> "%s"\r\n' % marker)
-        path = os.pathsep.join([str(root), os.curdir, "", base.ENV["PATH"]])
-        report = self.run_uninstaller(root, env=dict(base.ENV, PATH=path), cwd=root)
-        self.assertEqual(report["outcome"], "uninstalled")
-        self.assertFalse(marker.exists(), "a program of the project was started")
-        self.assertEqual(report["vcs"], ["git"], "the git that PATH has further on was found")
-        self.assertFalse((root / COPY).exists())
+        """The uninstaller starts git and svn by PATH, and the bridge's script a handful of tools
+        more. None of them may be one that lies in the project, whatever PATH says: the project
+        first, a folder below its top, the project alone, or no PATH at all, which a shell takes
+        for the working directory. The copy holds a file that the bridge did not put there, so
+        that the bridge asks git."""
+        for name, path, finds_git in (
+            ("the project and a folder in it come first", lambda root: os.pathsep.join([str(root), str(root / "tools"), os.curdir, "", base.ENV["PATH"]]), True),
+            ("nothing but the project", lambda root: os.pathsep.join([str(root), str(root / "tools")]), False),
+            ("no PATH at all", lambda root: None, False),
+        ):
+            with self.subTest(name):
+                root, _ = self.bridged()
+                self.git(root, "add", "-A")
+                self.git(root, "commit", "-q", "-m", "kit")
+                marker = root.parent / "ran"
+                self.write(root, COPY + "/extra.txt", "not the bridge's")
+                for folder in (root, root / "tools"):
+                    for program in ("git", "svn", "rm", "find", "mkdir", "chmod"):
+                        planted = self.write(folder, program, "#!/bin/sh\n: > '%s'\n" % marker.as_posix())
+                        os.chmod(planted, 0o755)
+                        self.write(folder, program + ".cmd", '@echo ran> "%s"\r\n' % marker)
+                env = {key: value for key, value in base.ENV.items() if key != "PATH"}
+                if path(root) is not None:
+                    env["PATH"] = path(root)
+                report = self.run_uninstaller(root, env=env, cwd=root)
+                self.assertEqual(report["outcome"], "uninstalled")
+                self.assertFalse(marker.exists(), "a program of the project was started")
+                self.assertFalse((root / COPY).exists(), "the copies went all the same")
+                self.assertEqual(any("no git is on PATH" in note for note in report["notes"]), not finds_git)
+
+    def test_without_project_no_program_of_the_repository_around_is_started(self):
+        """Without --project, git names the project, and git is found by PATH. Every folder that
+        git may name must be out of PATH before that, not only the working directory: git passes
+        over a folder whose .git is no repository and names one further up."""
+        for name in ("the working directory lies below the top", "a folder in between holds a .git that is no repository"):
+            with self.subTest(name):
+                root = self.project()
+                deep = root / "sub" / "deep"
+                deep.mkdir(parents=True)
+                if "in between" in name:
+                    (root / "sub" / ".git").mkdir()
+                marker = root.parent / "ran"
+                self.plant(root / "tools", marker, ("git", "svn"))
+                code, report, err = uninstall("--dry-run", cwd=deep, env=dict(base.ENV, PATH=os.pathsep.join([str(root / "tools"), base.ENV["PATH"]])))
+                self.assertEqual((code, err), (0, ""), report)
+                self.assertFalse(marker.exists(), "a program of the repository was started")
+                self.assertTrue(os.path.samefile(report["project"], root), "the git that PATH has outside the repository named the project")
+
+    def test_a_git_that_spells_the_top_folder_its_own_way_is_not_believed(self):
+        """A git that is built for another system names the top folder in a spelling that leads
+        this Python nowhere. Without --project nobody knows the project then, and "not installed"
+        would be an answer about a folder that is not there."""
+        root = self.folder()
+        self.by_hand(root)
+        installed = files_of(root)
+        env = dict(base.ENV, PATH=os.pathsep.join([str(self.git_of_another_system()), base.ENV["PATH"]]))
+        code, report, err = uninstall(cwd=root, env=env)
+        self.assertEqual((code, err), (1, ""), report)
+        self.assertEqual(report["outcome"], "blocked")
+        self.assertIn("--project", self.blocker(report, "top-folder-unknown")["fix"])
+        self.assertEqual(files_of(root), installed)
+        self.assertEqual(self.run_uninstaller(root, env=env)["outcome"], "uninstalled", "a project that was named needs no git")
+        self.assertEqual(files_of(root), {})
 
     def test_path_for_the_bridge_names_no_folder_of_the_project(self):
         module = uninstaller_module()
@@ -803,18 +883,31 @@ class ProjectIsInput(Case):
         for folder in (project, tools):
             folder.mkdir()
         self.link(base_folder / "alias", project)
+        (project / "node_modules" / ".bin").mkdir(parents=True)
         uninstaller = module.Uninstaller(argparse.Namespace(project=str(project), dry_run=True, restore_gitignore=False))
         uninstaller.root = project
+        inputs = [str(project), "", os.curdir, "relative", os.getcwd(), str(base_folder / "alias"), str(project / "node_modules" / ".bin"), str(base_folder / "alias" / "node_modules")]
         before = dict(os.environ)
         try:
-            os.environ["PATH"] = os.pathsep.join([str(project), "", os.curdir, "relative", str(base_folder / "alias"), '"%s"' % tools if WINDOWS else str(tools)])
             os.environ["ASB_CMD"] = "session"
+            os.environ["PATH"] = os.pathsep.join(inputs + ['"%s"' % tools if WINDOWS else str(tools)])
             environment = uninstaller.environment()
+            os.environ["PATH"] = os.pathsep.join(inputs)
+            nothing_left = uninstaller.environment()
+            del os.environ["PATH"]
+            no_path = uninstaller.environment()
+            os.environ["PATH"] = os.pathsep.join(inputs + [str(tools)])
+            uninstaller.keep_out_of_path(project)
+            own_path = os.environ["PATH"]
         finally:
             os.environ.clear()
             os.environ.update(before)
-        self.assertEqual(environment["PATH"], str(tools))
+        self.assertEqual(environment["PATH"], str(tools), "the project, a folder in it, each of them by another name, and what counts from the working directory are out")
         self.assertNotIn("ASB_CMD", environment, "the run must not pass for a hook's")
+        for name, left in (("only folders of the project", nothing_left), ("no PATH", no_path)):
+            folders = left["PATH"].split(os.pathsep)
+            self.assertTrue(folders and all(os.path.isabs(folder) and os.path.isdir(folder) for folder in folders), "%s: an empty PATH is the working directory to a shell, so the system's folders stand in: %r" % (name, left["PATH"]))
+        self.assertEqual(own_path, str(tools), "the uninstaller's own PATH, which git and svn get, names no folder of the project either, and none that counts from where they run")
 
 
 class Blockers(Case):
@@ -906,6 +999,124 @@ class Blockers(Case):
         self.assertEqual(report["problems"], [])
         self.assertEqual(files_of(root), installed)
         self.assertNotIn("clean", report, "the bridge's clean command ran only once the files were changed")
+
+    def test_what_lies_next_to_a_file_is_neither_followed_nor_taken(self):
+        """A file is written anew beside itself and then moved into place. The draft's name is
+        made up for the run and the draft is created in one step, so a link that the project holds
+        under a likely name is not written through, and a file of that name stays somebody's."""
+        root, _ = self.bridged()
+        settings = json.loads((root / SETTINGS).read_bytes())
+        settings["model"] = "sonnet"  # the file is written anew then, not deleted
+        self.write(root, SETTINGS, json.dumps(settings, indent=2) + "\n")
+        outside = self.write(root.parent, "outside.txt", "not the project's")
+        planted = root / (SETTINGS + ".uninstalling")
+        try:
+            os.symlink(outside, planted)
+        except OSError:  # this system lets a test make no link to a file: a file of that name, then
+            planted.write_text("somebody's", encoding="utf-8")
+        linked = os.path.islink(planted)
+        report = self.run_uninstaller(root)
+        self.assertEqual(report["outcome"], "uninstalled")
+        self.assertEqual(outside.read_text(encoding="utf-8"), "not the project's", "written through a link")
+        self.assertEqual(os.path.islink(planted), linked)
+        self.assertEqual(planted.read_text(encoding="utf-8"), "not the project's" if linked else "somebody's")
+        self.assertFalse(os.path.islink(root / SETTINGS))
+        self.assertEqual(json.loads((root / SETTINGS).read_bytes()), {"model": "sonnet"})
+        self.assertEqual(sorted(os.listdir(root / ".claude")), ["settings.json", "settings.json.uninstalling"], "the run's own draft is gone")
+
+    @unittest.skipUnless(WINDOWS, "elsewhere such a folder is one that cannot be written to, which another test has")
+    def test_a_folder_that_takes_no_new_file_stops_the_run_at_once(self):
+        """A folder that lets this user change its files and make none. tempfile.mkstemp() of an
+        older Python tries one name after another there without end (Python 3.11.9), so the
+        uninstaller makes its drafts itself, and a first refusal is the answer."""
+        root, _ = self.bridged()
+        settings = json.loads((root / SETTINGS).read_bytes())
+        settings["model"] = "sonnet"  # the file is written anew then, not deleted
+        self.write(root, SETTINGS, json.dumps(settings, indent=2) + "\n")
+        installed = files_of(root)
+        self.no_new_file_in(root / ".claude")
+        report = self.run_uninstaller(root, expect=1, timeout=120)
+        self.assertIn("Everything was put back", self.blocker(report, "write-failed")["message"])
+        self.assertEqual(files_of(root), installed)
+
+    def test_a_number_that_cannot_be_written_back_blocks(self):
+        """1E400 is JSON, and Python reads it as infinity, which no JSON writer writes: the file
+        would come back as one that Claude Code cannot read. NaN is no JSON at all, though Python
+        reads it."""
+        for name, number in (("a number beyond what Python holds", "1E400"), ("a word that is no JSON", "NaN")):
+            with self.subTest(name):
+                root, _ = self.bridged()
+                text = (root / SETTINGS).read_text(encoding="utf-8").replace("{", '{\n  "limit": %s,' % number, 1)
+                self.write(root, SETTINGS, text)
+                installed = files_of(root)
+                report = self.run_uninstaller(root, expect=1)
+                self.assertEqual(self.blocker(report, "settings-unreadable")["path"], SETTINGS)
+                self.assertEqual(files_of(root), installed)
+
+    @unittest.skipIf(WINDOWS, "Windows has no mode that keeps a folder's owner out of it")
+    def test_a_folder_that_nobody_may_look_into(self):
+        if os.geteuid() == 0:
+            self.skipTest("root may look everywhere")
+        with self.subTest("a skill folder of the project's own: it is no copy, and the bridge goes"):
+            root, _ = self.bridged()
+            own = root / ".claude" / "skills" / "own"
+            own.mkdir()
+            os.chmod(own, 0)
+            self.addCleanup(os.chmod, own, 0o755)
+            report = self.run_uninstaller(root)
+            self.assertEqual(report["outcome"], "uninstalled")
+            self.assertTrue(own.is_dir())
+            self.assertFalse((root / ".claude" / "hooks").exists())
+        with self.subTest(".claude itself: nothing can be said about it, so nothing is done"):
+            root, _ = self.bridged()
+            os.chmod(root / ".claude", 0)
+            self.addCleanup(os.chmod, root / ".claude", 0o755)
+            report = self.run_uninstaller(root, expect=1)
+            self.assertEqual(self.blocker(report, "cannot-read")["path"], ".claude")
+            os.chmod(root / ".claude", 0o755)
+            self.assert_kit_installed(root)
+
+    @unittest.skipIf(WINDOWS, "on Windows a read-only file refuses the change in the first place")
+    def test_a_read_only_file_is_put_back_as_it_was(self):
+        """The way in is a move over the file, which no mode of the file refuses. The way back
+        must be the same: a copy into the file would fail, and leave the settings without their
+        hooks next to scripts that are back."""
+        root, _ = self.bridged()
+        settings = json.loads((root / SETTINGS).read_bytes())
+        settings["model"] = "sonnet"
+        self.write(root, SETTINGS, json.dumps(settings, indent=2) + "\n")
+        os.chmod(root / SETTINGS, 0o444)
+        (root / RECORDS / "lock").mkdir()  # a sync that is running: the bridge's clean gives up
+        installed = files_of(root)
+        report = self.run_uninstaller(root, expect=1)
+        self.blocker(report, "clean-failed")
+        self.assertEqual(report["problems"], [])
+        self.assertEqual(files_of(root), installed)
+        self.assertEqual(stat.S_IMODE(os.stat(root / SETTINGS).st_mode), 0o444)
+
+    def test_a_lock_without_a_copy_on_record(self):
+        """A sync that was killed after it deleted its last copy leaves a lock and no manifest.
+        The bridge's clean finds no copy then and leaves the records where a lock lies in them.
+        A lock of less than two minutes is a sync at work: nothing goes. An older one is nobody's,
+        and the records go with the rest."""
+        root = self.project()
+        self.run_installer(root)
+        lock = root / RECORDS / "lock"
+        lock.mkdir(parents=True)
+        installed = files_of(root)
+        report = self.run_uninstaller(root, expect=1)
+        blocker = self.blocker(report, "clean-failed")
+        self.assertIn("seems to be at work", blocker["message"])
+        self.assertIn("two minutes", blocker["fix"])
+        self.assertEqual(files_of(root), installed)
+        self.assertTrue(lock.is_dir())
+        self.assert_kit_installed(root)
+        old = time.time() - 600
+        os.utime(lock, (old, old))
+        report = self.run_uninstaller(root)
+        self.assertEqual(report["outcome"], "uninstalled")
+        self.assertEqual(files_of(root), {})
+        self.assertFalse((root / ".claude").exists())
 
     def test_a_clean_that_fails_puts_everything_back_and_a_second_run_succeeds(self):
         """A sync that is running holds the bridge's lock, and clean gives up after a quarter of a
@@ -1106,6 +1317,87 @@ class Subversion(Case):
         report = self.run_uninstaller(root)
         self.assertEqual(self.svn(root, "propget", "svn:ignore", ".claude/skills").split(), ["*.tmp", "*"])
         self.assertIn("*.tmp", self.notes(report, "svn:ignore on .claude/skills holds the rule *"))
+
+    def test_a_folder_that_is_empty_on_the_disk_and_not_for_svn_stays(self):
+        """svn can know more in a folder than the disk holds. To delete such a folder in svn would
+        take the project's own files out of the repository with the commit that the report asks
+        for."""
+        for name, own, prepare, kept in (
+            ("a folder that this working copy leaves out", ".claude/commands/own.md", lambda root: self.svn(root, "update", "-q", "--set-depth", "exclude", ".claude/commands"), ".claude"),
+            ("a folder that this working copy holds in part", ".claude/skills/own/SKILL.md", lambda root: self.svn(root, "update", "-q", "--set-depth", "empty", ".claude/skills"), ".claude/skills"),
+            ("a file that is missing on the disk", ".claude/hooks/own.txt", lambda root: (root / ".claude" / "hooks" / "own.txt").unlink(), ".claude/hooks"),
+        ):
+            with self.subTest(name):
+                root = self.working_copy()
+                self.skill(root)
+                self.write(root, own, "the project's own")
+                self.svn(root, "add", "-q", ".agents", ".claude")
+                self.svn(root, "commit", "-q", "-m", "base")
+                self.sync(root, self.run_installer(root))
+                self.svn(root, "commit", "-q", "-m", "kit")
+                self.svn(root, "update", "-q")
+                prepare(root)
+                report = self.run_uninstaller(root)
+                self.assertEqual(report["outcome"], "uninstalled")
+                stays = [entry for entry in report["files"] if entry["path"] == kept and entry["action"] == "keep"]
+                self.assertEqual(len(stays), 1, report["files"])
+                self.assertIn("svn", stays[0]["why"])
+                self.assertTrue((root / kept).is_dir())
+                self.assertNotEqual(self.status(root).get(kept), "D")
+                self.svn(root, "commit", "-q", "-m", "Remove agent-skills-bridge")
+                in_repository = tool("svn", "--non-interactive", "list", "-R", (root.parent / "repo").as_uri()).replace("\\", "/").split()
+                self.assertIn(own, in_repository, "the project's own file is still in the repository")
+                self.assertNotIn(SH, in_repository, "and the kit is not")
+
+    def test_what_svn_did_not_know_before_it_does_not_know_after(self):
+        """The installer schedules the kit's files and, on the way to them, every folder that svn
+        did not know (svn add --parents), and the project's own settings.json with the hooks in
+        it. Where a folder stays, because files of the project's own are in it, svn forgets it
+        again, and the settings file as well."""
+        root = self.working_copy()
+        self.skill(root)
+        self.svn(root, "add", "-q", ".agents")
+        self.svn(root, "commit", "-q", "-m", "skill")
+        own = {
+            ".claude/settings.json": '{\n  "model": "sonnet"\n}\n',
+            ".claude/settings.local.json": "{}\n",
+            ".claude/hooks/own.sh": "#!/bin/sh\n",
+            ".claude/skills/mine/SKILL.md": "---\nname: mine\n---\n",
+        }
+        for rel, text in own.items():
+            self.write(root, rel, text)
+        before, unknown = files_of(root), self.status(root)
+        self.assertEqual(unknown, {".claude": "?"}, "control: svn knows nothing of .claude")
+        self.sync(root, self.run_installer(root))
+        self.assertEqual(self.status(root).get(".claude"), "A", "control: the installer scheduled it")
+        report = self.run_uninstaller(root)
+        self.assertEqual(report["outcome"], "uninstalled")
+        self.assertEqual(self.status(root), unknown)
+        self.assertEqual(files_of(root), before)
+        self.assertIn("svn revert -- .claude/settings.json", report["vcs_steps"])
+        self.assertIn("svn revert --depth empty -- .claude", report["vcs_steps"])
+
+    def test_an_svn_that_cannot_read_the_working_copy_makes_the_run_incomplete(self):
+        """svn is there and does not answer for this working copy: one that a newer svn wrote, for
+        example. Its silence must not pass for "svn does not know the file". The run would call
+        itself done, and the next svn update would bring the kit back."""
+        root = self.working_copy()
+        self.run_installer(root)
+        self.svn(root, "commit", "-q", "-m", "kit")
+
+        def too_old(uninstaller):
+            uninstaller.svn_ask = lambda *arguments: (1, "", "svn: E155021: This client is too old to work with the working copy")
+
+        code, report = self.inside(root, too_old)
+        self.assertEqual((code, report["outcome"]), (3, "incomplete"), report)
+        said = " ".join(report["problems"])
+        self.assertIn("E155021", said)
+        self.assertIn("svn delete", said)
+        self.assertIn("svn update", said)
+        self.assertNotIn("vcs_steps", report)
+        self.assertFalse((root / SH).exists(), "the files are gone, and the report says what is left to do")
+        self.assertTrue((root / ".claude" / "hooks").is_dir(), "a folder that svn may know stays")
+        self.assertEqual(self.status(root).get(SH), "!")
 
     def test_dry_run_names_the_svn_steps_and_takes_none(self):
         root = self.working_copy()

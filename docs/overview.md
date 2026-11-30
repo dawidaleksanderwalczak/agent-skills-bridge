@@ -5,8 +5,7 @@
 Each repository may have one set of project-specific Agent Skills that every AI coding tool on
 every developer machine can use. The tool-neutral place for them is `.agents/skills/`.
 Codex, GitHub Copilot, Cursor, JetBrains Junie and OpenCode read that folder directly. **Claude Code
-does not.** It loads project skills only from `.claude/skills`. That was checked in the Claude Code
-2.1.330 program, and no release note up to 2.1.332 changes it. The feature request,
+does not.** It loads project skills only from `.claude/skills`. The feature request,
 [anthropics/claude-code#31005](https://github.com/anthropics/claude-code/issues/31005), is still
 open.
 
@@ -18,43 +17,17 @@ The **Agent Skills Bridge** closes the gap from inside Claude Code. Three hooks,
 - they keep those copies in sync while people work;
 - they stop Claude from editing a copy by mistake.
 
-Developers install nothing and run nothing. A POSIX shell script and a PowerShell twin cover Windows,
+A POSIX shell script and a PowerShell twin cover Windows,
 macOS and Linux, in git and in svn. The kit works next to an existing `.claude` folder: its own
 settings, hooks and Claude-only skills stay as they are.
 
-**Verification:**
-- The automated tests pass on these platforms:
-  - Windows 11: Git Bash, and Windows PowerShell 5.1.
-  - Ubuntu 24.04: dash, bash and zsh, each used as `sh`.
-  - Alpine: BusyBox.
-- The tests include git and svn repositories that already have a `.claude` folder.
-- The hooks were observed working in live Claude Code 2.1.330 sessions.
-- A check from `cmd.exe` confirmed that Claude Code never runs hooks in cmd, and that the kit works for
-  people who work in cmd.
-
----
-
-## 2. Problem and requirements
-
-### Which tool reads which folder (November 2026)
-
-| Tool | Reads `.agents/skills` | Reads `.claude/skills` |
-|---|---|---|
-| **Claude Code** (CLI, desktop, IDE) | **no** | yes: its only project location |
-| OpenAI Codex (CLI, IDE) | yes | no |
-| GitHub Copilot (CLI, VS Code, cloud agent) | yes | yes; for the same name, `.agents` wins |
-| Cursor (IDE, `cursor-agent`) | yes | yes; both copies are listed |
-| JetBrains Junie | yes | no |
-| OpenCode | yes | yes; 2.x prefers `.agents`, 1.x lists both with a warning |
-
-### Requirements
+## 2. Requirements
 
 - **One source of truth.** Skills live in the repository and are reviewed like code.
 - **Every environment.** Windows, macOS and Linux; git and svn; Claude Code in the desktop app and
   in a terminal, whichever shell that terminal runs (cmd, PowerShell, Git Bash, zsh and so on).
 - **Fits existing repositories.** It works next to an existing `.claude` folder with its own
   settings, hooks, ignore rules and Claude-only skills.
-- **No setup per person.** Nothing to install or remember, not even after a pull or update.
 - **No fragile mechanisms.** No symlinks (they need privileges on Windows and break in version
   control), and no generated files in version control.
 - **Safe.** It never overwrites or deletes someone's work, and a failure never blocks a session or an
@@ -62,8 +35,6 @@ settings, hooks and Claude-only skills stay as they are.
 - **Cheap.** It can run at every session start, including on Windows machines whose security software
   makes every process start slow.
 - **Removable.** Easy to take out once Claude Code reads `.agents/skills` itself.
-
----
 
 ## 3. Solution at a glance
 
@@ -88,8 +59,6 @@ flowchart LR
   its own `.gitignore` (`*`), so git ignores it whatever else is in `.claude/skills`.
 - **Trigger.** Claude Code's own hooks. There are no git hooks, build steps or installers. The copies
   exist only on machines where Claude Code runs.
-
----
 
 ## 4. How it works
 
@@ -207,7 +176,7 @@ set \' ; test -r "$CLAUDE_PROJECT_DIR/.claude/hooks/agent-skills-bridge.sh" || e
   and MultiEdit the guard starts on each call and exits at once, without starting a program of its
   own.
 
----
+
 
 ## 5. Support matrix
 
@@ -236,8 +205,6 @@ set \' ; test -r "$CLAUDE_PROJECT_DIR/.claude/hooks/agent-skills-bridge.sh" || e
 
 For the tools that list skills twice, switches exist. In the Cursor IDE, turn off the third-party
 skills setting. In OpenCode 1.x, set `OPENCODE_DISABLE_CLAUDE_CODE_SKILLS=1`.
-
----
 
 ## 6. Adoption
 
@@ -360,7 +327,6 @@ terminal CLI. It takes about ten minutes and assumes no knowledge of the kit. A 
 Each step gives the exact commands for Windows and for macOS, Linux and Git Bash, and says what you
 should see. A closing table names the likely cause and the fix for each failed check.
 
----
 
 ## 7. Claude desktop worktree sessions
 
@@ -379,7 +345,6 @@ bridge follows the same rule.
 - **This is not specific to the bridge.** Plain `.claude/settings.json` and `.claude/skills` content
   behaves the same way in these sessions.
 
----
 
 ## 8. Verification evidence
 
@@ -1021,11 +986,12 @@ with nothing but the Python of Apple's command line tools is one. The report the
 `python too old` and names the installation by hand. And the review ran on Windows and Linux: no
 Mac was at hand, and no Python from 3.6 to 3.9 (see "Not run yet" in [testing.md](testing.md)).
 
-### The uninstaller skill (27 November 2026)
+### The uninstaller skill (27 and 30 November 2026)
 
-Until this day a project lost the bridge by hand, in three steps from the README. The plugin's
+Until then a project lost the bridge by hand, in three steps from the README. The plugin's
 second skill, `uninstalling-agent-skills-bridge`, does it now (section 11). The kit's scripts did
-not change. The kit's documentation, the README and the plugin's texts name the skill.
+not change, and the installer only where the second reader's findings held for it too (below). The
+kit's documentation and the README name the skill.
 
 The uninstaller has its own tests, `tests/test_uninstall_bridge.py`. Most of them install the kit
 with the real installer, let the bridge make its copies, uninstall, and then compare the project
@@ -1044,22 +1010,41 @@ with what it was before the installation, byte for byte. They cover:
 - a skill of someone's own in the place of a copy, a copy that the bridge leaves alone, and a
   folder with the mark of a copy that no record names: each stays and is named in the report;
 - the project's own scripts, with ones in their place that would leave a trace: none is started.
-  Programs named `git`, `svn`, `rm` and `find` in the project, with the project first on PATH:
+  Programs named `git`, `svn`, `rm`, `find`, `mkdir` and `chmod` in the project and in a folder
+  below its top, with the project first on PATH, with nothing else on PATH, and without a PATH:
   none is started either;
-- a `settings.json` that cannot be read, a link in the place of `.claude` or of a file, a file
-  that cannot be deleted, and a `clean` that fails because a sync holds the lock: each stops the
-  run, and the project is as it was;
+- a `settings.json` that cannot be read or that holds a number which no JSON writer writes back,
+  a link in the place of `.claude` or of a file, a folder that nobody may look into, a file that
+  cannot be deleted, and a `clean` that fails because a sync holds the lock: each stops the run,
+  and the project is as it was, a read-only file included;
+- a link under the name of the draft that a file is written through: nothing is written to where
+  it leads, and a file of that name stays as it is;
+- a lock that a killed sync left behind without a copy on record: a young one stops the run, an
+  old one goes with the records;
 - the rule in `.gitignore`: offered, left alone without the flag, put back with it;
 - svn: a kit that was scheduled and never committed leaves `svn status` empty, with copies and
   without; a committed kit is scheduled for deletion and commits; `svn:ignore` loses `*` where
-  the folder stays, and keeps a value with rules of the project's own; a step that svn refuses
-  makes the run incomplete;
+  the folder stays, and keeps a value with rules of the project's own; a `.claude` folder that
+  svn did not know before the installation is unknown to it again; a step that svn refuses and an
+  svn that cannot read the working copy make the run incomplete;
+- svn: a folder that is empty on the disk and not for svn stays, in a working copy that leaves a
+  part of it out, in one that holds it without its contents, and where a file is missing. After
+  the commit, the repository still has the project's own file;
 - the hook commands that a running session still holds, run after the removal in `sh` and in
   Windows PowerShell: they end with 0 and make no copy;
 - the skill folder against the Agent Skills specification, the descriptions of the two skills
   against each other, and the code that the two scripts share.
 
-UNINSTALLER-RESULTS
+| Platform | Uninstaller tests | Installer tests |
+|---|---|---|
+| Windows 11, Python 3.11, Git Bash as the hook shell | 84 run, 4 skipped | 87 run, 3 skipped |
+| Windows 11, Python 3.14 | 84 run, 4 skipped | 87 run, 3 skipped |
+| Ubuntu 24.04 (WSL2), Python 3.12, dash, as a user | 84 run, 3 skipped | 87 run, 6 skipped |
+| Ubuntu 24.04 (WSL2), Python 3.12, dash, as root | 84 run, 5 skipped | 87 run, 7 skipped |
+
+Every test that ran passed. A case that needs something the system lacks is skipped: on Windows a
+link to a file and what depends on the mode of a file or a folder, in WSL the PowerShell cases,
+and for root the cases in which a file must refuse a change.
 
 The installer and the uninstaller are each one file that stands alone, as a skill's script should
 be, so they hold the same code for finding a Python, finding and running a program and printing
@@ -1076,7 +1061,52 @@ Defects that came out while the uninstaller was written and tested:
 | A hook entry of an older kit starts the script without looking for it first. Once the script is gone, it fails in every session that was already running: with status 2 in dash and BusyBox, which Claude Code reads as the guard's refusal of every Write (checked: dash 2, BusyBox 2, bash 1, zsh 127). The report said that the hooks "do nothing". | Where such an entry went, the report's first next step is a new session, and it says why. The removal cannot change what a running session holds. |
 | In an svn working copy where no session had run, `.claude/skills` was empty: the installer gives git the anchor there, and svn only `svn:ignore`. The uninstaller left every empty folder alone, so that folder stayed scheduled, and `.claude` with it. | An empty `.claude/skills` that svn knows and whose `svn:ignore` is `*` alone is the installer's, and goes. Any other empty folder stays. |
 | When svn refused a step, the report listed the folders after it as deleted. | They are listed as kept, and the run ends as incomplete. |
-UNINSTALLER-REVIEW
+
+**A second reader** went through the script before it was committed, with the task to break it:
+never to delete what is not the kit's, never to start a program of the project's, to say `blocked`
+only where everything is back. It reproduced each of these on Windows 11 and in WSL:
+
+| Finding | Fix |
+|---|---|
+| A file was written anew through a draft named `<file>.uninstalling`. A link under that name, which a repository can hold, was written through: the settings landed in the file that it led to, outside the project. A file of that name was taken, and a folder of that name lost its mode. | The draft's name is made up for the run, and the draft is created in one step that fails where the name is taken. |
+| svn: a folder was deleted in svn whenever the disk showed nothing in it. svn can know more: a folder that the working copy leaves out (`--set-depth exclude`), one that it holds without its contents, a file that is missing. The commit that the report asks for took the project's own files out of the repository. | The uninstaller asks svn what it knows in the folder (`svn info -R`, which asks the working copy and not the repository), and deletes the folder in svn only where that is nothing. |
+| With a PATH that named nothing but the project, or with none, the bridge's `clean` was handed an empty PATH, which a shell takes for the working directory: the project's `mkdir`, `rm` and `chmod` were started (dash). A PATH entry for a folder below the project's top was searched for `git`. | The uninstaller takes every folder that lies in the project out of its PATH before it looks for a program, and hands the system's folders on where nothing is left. |
+| An svn that cannot read the working copy, because a newer svn wrote it, passed for "svn does not know this file". The run said `uninstalled`, and the next `svn update` brought the kit back. | svn is asked for the working copy's top folder first. No answer makes the run `incomplete`, and the report names the commands to run by hand. |
+| A settings file that is read-only (Linux) was rewritten by a move, and put back by a copy into the file, which failed: `incomplete`, with the hooks gone and the scripts back. | The way back is the way in: a draft, moved over the file. |
+| A lock that a killed sync left behind, with no copy on record: `clean` leaves the records where a lock lies in them, so every run ended `incomplete`. | After a `clean` that found no copy, a lock of less than two minutes stops the run, as a sync at work. An older one goes with the records, by the bridge's own rule for a stale lock. |
+| The last check called a folder under the name of a kit file "still there", which the plan had left alone and said so: `incomplete` for a removal that was done. | The check looks for what the plan took for the kit's. |
+| svn: a `.claude` folder that svn did not know before the installation stayed scheduled for addition after the removal, where files of the project's own kept it, and so did the project's own `settings.json`. | svn forgets such a folder and the settings file again (`svn revert`), where it knows nothing else in the folder. |
+| A number such as `1E400` in the settings came back as `Infinity`, which is no JSON, so Claude Code could no longer read the file. | A file with such a number is not rewritten: the run is blocked, as for a file that is no JSON. |
+| A folder that nobody may look into ended the run as "the uninstaller failed" (Python 3.12). | A `.claude` folder that cannot be read is a blocker of its own, and a folder in `.claude/skills` that cannot be read is no copy. |
+| Where `clean` unlinked a link that had the name of a copy, the folders that were empty after that stayed, and a second run called them nobody's. | The folders are looked at again after `clean`, and not only as the plan foresaw them. |
+
+The review added ten tests and changed two. All twelve fail on the uninstaller as it was before.
+
+Three of the findings held for the installer too (the draft under a fixed name, the PATH entry
+below the project's top, `1E400` written back as `Infinity`), and are fixed there in the same way,
+each with a test that fails on the installer as it was.
+
+A second reader went through that change as well, and reproduced five more defects on Windows 11
+and in WSL. They are fixed in both scripts, and each has a test:
+
+| Finding | Fix |
+|---|---|
+| Windows, Python 3.11: where a folder takes no new file, the run never answered. `tempfile.mkstemp`, which had made the drafts since the first review, tries one name after another there without end (checked with 3.11.9; 3.14 answers at once). | The scripts make their drafts themselves, in one step that fails where the name is taken, and a first refusal is the answer. |
+| A folder of the project on PATH was known by its spelling. In another letter case on a file system that takes either (a Windows drive in WSL), with the prefix `\\?\`, or by the name of a share, its programs were started. | The file system is asked at every step up from a PATH entry whether this is the project. |
+| Without `--project`, only the nearest folder with a `.git` was kept out of PATH before git was asked for the top folder. git passes over a `.git` that is no repository, and the `git` of the repository further up was the one that was asked. | git is looked for outside every folder from the working directory upwards that holds a `.git`. |
+| A new file got its mode from the user's mask alone, also in a folder with a default ACL, where any other new file gets it from that rule. | The draft of a new file is created as any new file is. |
+| A top folder that git named was taken on faith. A git that is built for another system names one that this Python cannot find: with `--project` the run ended as "the installer failed", and without it a dry run reported what it would change in a folder that is not there. | The answer counts only where the working directory lies in that folder. Without `--project` the run is blocked otherwise, and asks for the option. |
+
+Left as they are, each by choice:
+
+- Started by a Python older than 3.11, the scripts may go on with a newer one from a PATH folder
+  below the project's top, such as a virtual environment there.
+- The project is the folder that was named. A program elsewhere in the repository around it,
+  `tools/git` next to `packages/app`, is not the project's.
+- A file that is rewritten or put back belongs to the user who ran the script, with that user's
+  group.
+- Where the project is the user's home folder, Git Bash itself puts the folder `bin` in it on the
+  PATH of every script, the hooks' included.
 
 The skill's text was tried on fresh agents that had only `SKILL.md` and a throwaway project, with
 the placeholder for the skill's folder not filled in. Each ran the one command and read no other
@@ -1092,10 +1122,13 @@ file:
 In every project the files were then compared with the commit before the installation: the
 project's own `settings.json` and `.gitignore` were the same, byte for byte.
 
+The agents ran the uninstaller as it was before the second reader's findings. The skill's text
+has not changed since.
+
 Not run: macOS; a live Claude Code session in which a user types the command; a Windows machine
-without Git Bash, where only the PowerShell twin's `clean` ran, in a test that tells the
-uninstaller which shell it found; BusyBox, whose image holds no Python; Python 3.12 and 3.13 on
-Windows.
+without Git Bash, whose case ran in tests only, where the uninstaller is told that there is no
+Git Bash or finds none because git is not on PATH; BusyBox, whose image holds no Python; Python
+3.12 and 3.13 on Windows; an svn older than 1.14.
 
 ### cmd.exe check (25 November 2026)
 
@@ -1155,8 +1188,6 @@ Write and NotebookEdit, without a filter.
   "The uninstaller skill" above.
 - The terminal Claude Code CLI on the test machine (its login had expired), and cloud sessions.
 
----
-
 ## 9. Alternatives considered
 
 | Option | Decision | Reason |
@@ -1169,8 +1200,6 @@ Write and NotebookEdit, without a filter.
 | Make `.claude/skills` the canonical folder | rejected | Codex and Junie don't read it, and `.agents/skills` is the emerging standard. |
 | One `.gitignore` in `.claude/skills` for all copies | replaced | It hid Claude-only skills from git, and it did nothing where a team already had its own file there. |
 | **A local copy driven by Claude Code hooks, each copy ignoring itself** | **chosen** | It needs no setup, no symlinks and no generated files in version control. It works on every OS, in both VCSs and next to existing `.claude` content. Python's `venv` and pytest's cache use the same self-ignoring pattern. |
-
----
 
 ## 10. Limitations and risks
 
@@ -1194,7 +1223,6 @@ Write and NotebookEdit, without a filter.
 | A folder that the bridge left to git keeps the copy's `.gitignore` | Git ignores new files in that folder. | Delete that `.gitignore` when you work in the folder. Back on the branch with the skill in `.agents/skills`, the bridge makes the copy again. |
 | The two implementations drift apart | One platform starts behaving differently from the others. | One test suite runs both implementations against the same scenarios. |
 
----
 
 ## 11. Exit plan
 
@@ -1209,7 +1237,8 @@ The skill's uninstaller, `scripts/uninstall_bridge.py`, is a Python script witho
 built like the installer. It:
 
 1. plans the whole removal before it changes a file. A `settings.json` that names the bridge and
-   cannot be read as JSON, and a link in the place of `.claude`, stop it there;
+   cannot be read as JSON, a `.claude` folder that cannot be looked into, and a link in the place
+   of `.claude` stop it there;
 2. takes the bridge's hook entries out of `.claude/settings.json` and
    `.claude/settings.local.json`, those of an older kit included, and leaves every other setting,
    the indentation and the line endings as they are. A `settings.json` that held nothing else goes;
@@ -1219,12 +1248,16 @@ built like the installer. It:
 4. has the bridge delete its copies and its records, with `clean`. Only the bridge can tell its
    copy from a skill of someone's own (section 8, "Who owns a copy"), so the uninstaller does not
    decide that a second time;
-5. tells svn about the deletions and takes `*` out of `svn:ignore`, deletes the folders that are
-   empty now, and checks that nothing of the bridge is left.
+5. deletes the folders that this run emptied, and tells svn: it schedules the kit's files for
+   deletion, takes `*` out of `svn:ignore`, and takes back what the installer scheduled on the way
+   (`svn add --parents`). A folder goes in svn only where svn itself knows nothing else in it;
+6. checks that nothing of the bridge is left.
 
-Every file that it changes or deletes is copied to a folder outside the project first. A file that
-cannot be written or deleted, and a `clean` that fails, put every file back. A step that svn
-refuses after that leaves the run `incomplete`. The uninstaller never commits.
+Every file that it changes or deletes is copied to a folder outside the project first. A file is
+written anew as a draft beside it, under a name that is made up for the run, and moved into place.
+A file that cannot be written or deleted, and a `clean` that fails, put every file back. A step
+that svn refuses after that, and an svn that does not answer, leave the run `incomplete`. The
+uninstaller never commits.
 
 Its answer is one JSON object on stdout, the report, and nothing on stderr. The report's `outcome`
 is the verdict, and the exit code says the same: `uninstalled` or `not installed` (0), `blocked`
@@ -1240,7 +1273,9 @@ Four decisions shape it:
   a hook on this machine. The `clean` that runs is the plugin's copy of the bridge, from the
   installing skill next to the uninstaller. Both scripts of the bridge take the folder two levels
   above their own for the project, so that copy lies in `.claude/agent-skills-bridge-uninstall/`
-  for the one run. It finds git and svn through a PATH that names no folder of the project.
+  for the one run. Before it looks for git, svn or a shell, the uninstaller takes every folder
+  that lies in the project out of its PATH, and where nothing is left it hands the system's own
+  folders to the bridge's script: an empty PATH is the working directory to a shell.
 - **The hooks go before the copies.** The hook entries and the scripts are gone when `clean` runs.
   A session that was running still holds the hooks, and from that moment they find no script and
   do nothing, so no hook makes the copies again behind the uninstaller. Should `clean` fail, on a
@@ -1266,17 +1301,3 @@ and the report names it.
 3. Delete `.claude/hooks/agent-skills-bridge.*`. Delete `.claude/hooks/.gitattributes` unless it
    holds rules of the project's own or other shell scripts there need its rule, and the anchor
    unless it holds rules of the project's own.
-
----
-
-## 12. References
-
-- Claude Code feature request for `.agents/skills`:
-  [anthropics/claude-code#31005](https://github.com/anthropics/claude-code/issues/31005)
-- Agent Skills specification: <https://agentskills.io/specification>
-- Claude Code skills documentation: <https://code.claude.com/docs/en/skills>
-- Kit documentation: [`agent-skills-bridge.md`](../plugins/agent-skills-bridge/skills/installing-agent-skills-bridge/assets/kit/hooks/agent-skills-bridge.md),
-  which the installer puts into every project as `.claude/hooks/agent-skills-bridge.md`
-- Tests and where they passed: [testing.md](testing.md)
-- The tool behaviour described here was checked against each tool's documentation in November 2026.
-  Cursor's duplicate listing is documented only on its forum.

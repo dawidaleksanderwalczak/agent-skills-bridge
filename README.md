@@ -107,9 +107,5 @@ On a machine without Python, remove the bridge by hand:
 |---|---|
 | [docs/overview.md](docs/overview.md) | Design, safety properties, support matrix, alternatives, risks |
 | [docs/manual-installation.md](docs/manual-installation.md) | Installation by hand, for a machine without Python |
-<<<<<<< HEAD
 | [removing-by-hand.md](plugins/agent-skills-bridge/skills/uninstalling-agent-skills-bridge/references/removing-by-hand.md) | Removal by hand, for a machine without Python |
-| [docs/testing.md](docs/testing.md) | What the tests cover, where they passed, and how to run them |
-=======
->>>>>>> main
 | `.claude/hooks/agent-skills-bridge.md`, in an installed project | Everyday use, svn, worktrees, manual test, troubleshooting |
