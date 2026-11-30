@@ -20,6 +20,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from typing import Any, Callable, cast
 
 sys.dont_write_bytecode = True  # a test loads the uninstaller as a module: no __pycache__ in the skill folder
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # with -I, Python does not look next to the script
@@ -56,7 +57,7 @@ def tearDownModule():
     base.tearDownModule()
 
 
-def uninstall(*flags, cwd=None, python=None, env=None, script=None, timeout=300):
+def uninstall(*flags: str, cwd: Path | None = None, python: str | None = None, env: dict[str, str] | None = None, script: Path | None = None, timeout: int = 300) -> tuple[int, Any, str]:
     """Run the uninstaller the way the skill says. Returns (exit code, report, stderr)."""
     done = subprocess.run(
         [python or sys.executable, "-I", "-S", str(script or UNINSTALLER), *flags],
@@ -70,26 +71,30 @@ def uninstall(*flags, cwd=None, python=None, env=None, script=None, timeout=300)
     return done.returncode, json.loads(out) if out.strip() else None, done.stderr.decode("utf-8", "replace")
 
 
-def uninstaller_module():
+def uninstaller_module() -> Any:
     """The uninstaller as a module, for the few functions that are tested by themselves."""
     spec = base.importlib.util.spec_from_file_location("uninstall_bridge", UNINSTALLER)
+    assert spec is not None and spec.loader is not None
     module = base.importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-def remove(path):
+def remove(path: Path) -> None:
     """Delete a folder that holds read-only files, as every copy of the bridge does."""
 
-    def writable(function, target, _):
+    def writable(function: Callable[..., object], target: str | Path, _: object) -> None:
         os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
         function(target)
 
-    shutil.rmtree(path, onerror=writable)
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=writable)
+    else:
+        shutil.rmtree(path, onerror=writable)
 
 
 class Case(base.Case):
-    def run_uninstaller(self, root, *flags, expect=0, **more):
+    def run_uninstaller(self, root: Path, *flags: str, expect: int = 0, **more: Any) -> Any:
         code, report, err = uninstall("--project", str(root), *flags, **more)
         self.assertEqual(code, expect, "exit code %s, report: %s\n%s" % (code, json.dumps(report, indent=1), err))
         self.assertEqual(err, "", "the uninstaller writes nothing to stderr")
@@ -97,7 +102,7 @@ class Case(base.Case):
         self.assert_backups_are_the_tests_own(report)
         return report
 
-    def sync(self, root, report):
+    def sync(self, root: Path, report: dict[str, Any]) -> None:
         """Let the bridge make its copies, in the shell that Claude Code runs the hooks in."""
         shell = report["status_shell"]
         if "powershell" in Path(shell).name.lower():
@@ -107,10 +112,10 @@ class Case(base.Case):
         self.assertTrue((root / COPY / "SKILL.md").is_file(), "control: the bridge made the copy")
         self.assertTrue((root / RECORDS).is_dir(), "control: and put it on record")
 
-    def skill(self, root, name="demo"):
+    def skill(self, root: Path, name: str = "demo") -> None:
         self.write(root, ".agents/skills/%s/SKILL.md" % name, "---\nname: %s\ndescription: Demo.\n---\n\nBody of %s.\n" % (name, name))
 
-    def bridged(self, name="project", root=None):
+    def bridged(self, name: str = "project", root: Path | None = None) -> tuple[Path, dict[str, bytes]]:
         """A git repository with one skill, the kit installed and the copy made. Returns the
         project and its files as they were before the installation."""
         root = root or self.project(name)
@@ -119,12 +124,12 @@ class Case(base.Case):
         self.sync(root, self.run_installer(root))
         return root, before
 
-    def by_hand(self, root):
+    def by_hand(self, root: Path) -> None:
         """A project that has the kit's files and hook entries, put there without the installer."""
         for target in (SH, PS1, DOC, SETTINGS):
             self.write(root, target, kit(target))
 
-    def assert_gone(self, root):
+    def assert_gone(self, root: Path) -> None:
         """Nothing of the bridge is left: no hook entry, no file of the kit, no copy, no record."""
         for target in (SH, PS1, DOC, OLD_TESTS, WORKSHOP, RECORDS, COPY):
             self.assertFalse((root / target).exists(), target)
@@ -132,12 +137,12 @@ class Case(base.Case):
             if (root / target).is_file():
                 self.assertEqual(base.bridge_commands(json.loads((root / target).read_bytes().decode("utf-8-sig"))), [], target)
 
-    def notes(self, report, said):
+    def notes(self, report: dict[str, Any], said: str) -> str:
         found = [note for note in report["notes"] if said in note]
         self.assertTrue(found, "no note says %r: %s" % (said, report["notes"]))
         return found[0]
 
-    def inside(self, root, prepare):
+    def inside(self, root: Path, prepare: Callable[[Any], None]) -> tuple[int, dict[str, Any]]:
         """Run the uninstaller inside the test's own Python, for the few cases that must put
         something else in the place of a part of it: `prepare` gets the uninstaller before it runs.
         Returns (exit code, report)."""
@@ -157,18 +162,19 @@ class Case(base.Case):
         self.assert_backups_are_the_tests_own(uninstaller.report)
         return code, uninstaller.report
 
-    def assert_backups_are_the_tests_own(self, report):
+    def assert_backups_are_the_tests_own(self, report: dict[str, Any]) -> None:
         """A test must leave nothing in the user's temp folder."""
         if report.get("backups"):
             self.assertTrue(Path(report["backups"]).is_relative_to(os.path.realpath(base.SCRATCH)), report["backups"])
 
 
-def frontmatter(skill):
+def frontmatter(skill: Path) -> tuple[dict[str, str], list[str]]:
     """SKILL.md of a skill folder as (frontmatter fields, lines of the body)."""
     lines = (skill / "SKILL.md").read_text(encoding="utf-8").split("\n")
     if lines[0] != "---":
         raise AssertionError("the frontmatter must open on the first line")
     end = lines.index("---", 1)
+    fields: dict[str, str]
     fields, key = {}, None
     for line in lines[1:end]:
         if line.startswith(" ") and key:
@@ -179,12 +185,12 @@ def frontmatter(skill):
     return fields, lines[end + 1 :]
 
 
-def code_of(path):
+def code_of(path: Path) -> dict[str, str]:
     """The functions, classes and methods of a Python file by name, each as its code without the
     documentation: what two files must have in common to do the same."""
-    found = {}
+    found: dict[str, str] = {}
 
-    def bare(node):
+    def bare(node: ast.FunctionDef | ast.ClassDef) -> str:
         for part in ast.walk(node):
             body = getattr(part, "body", None)
             if isinstance(part, (ast.FunctionDef, ast.ClassDef)) and body and isinstance(body[0], ast.Expr) and isinstance(getattr(body[0], "value", None), ast.Constant):
@@ -271,12 +277,12 @@ class SkillFolder(unittest.TestCase):
 
     def test_uninstaller_imports_the_standard_library_only(self):
         tree = ast.parse(UNINSTALLER.read_text(encoding="utf-8"))
-        modules = set()
+        modules: set[str] = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 modules.update(alias.name.split(".")[0] for alias in node.names)
             elif isinstance(node, ast.ImportFrom):
-                modules.add(node.module.split(".")[0])
+                modules.add(cast(str, node.module).split(".")[0])
         self.assertLessEqual(modules, set(sys.stdlib_module_names))
 
     def test_source_reads_as_python_3_7(self):
@@ -371,7 +377,7 @@ class OlderPython(Case):
     """python3 is older than 3.11 on many machines that have a newer Python under another name. The
     uninstaller looks for that one on PATH and goes on with it, as the installer does."""
 
-    def start_older(self, *flags, path):
+    def start_older(self, *flags: str, path: str) -> tuple[int, Any, str]:
         old = base.older_python()
         if old is None and WINDOWS:
             self.skipTest("no Python older than 3.11 here, and no link to play one with")
@@ -614,7 +620,7 @@ class RoundTrip(Case):
         self.assertEqual(status, sorted(["D", target] for target in base.KIT_FILES), "the copies were never in git, so only the kit shows")
         step = [step for step in report["next_steps"] if "git add" in step]
         self.assertEqual(len(step), 1, report["next_steps"])
-        command = base.re.search(r"`(git add -u -- [^`]+)`", step[0]).group(1).split()
+        command = cast(base.re.Match[str], base.re.search(r"`(git add -u -- [^`]+)`", step[0])).group(1).split()
         self.assertEqual(sorted(command[4:]), sorted(base.KIT_FILES))
         self.git(root, *command[1:])
         self.git(root, "commit", "-q", "-m", "Remove agent-skills-bridge")
@@ -634,7 +640,7 @@ class RoundTrip(Case):
         self.assertEqual(report["outcome"], "uninstalled")
         step = [step for step in report["next_steps"] if "git add" in step]
         self.assertEqual(len(step), 1, report["next_steps"])
-        command = base.re.search(r"`(git add -u -- [^`]+)`", step[0]).group(1).split()
+        command = cast(base.re.Match[str], base.re.search(r"`(git add -u -- [^`]+)`", step[0])).group(1).split()
         self.assertEqual(sorted(command[4:]), sorted(base.KIT_FILES))
         tool(*command, cwd=package)
         staged = self.git(top, "status", "--porcelain").splitlines()
@@ -734,7 +740,7 @@ class Leftovers(Case):
         self.assertFalse((root / RECORDS).exists())
         self.assert_kit_gone_but(root, COPY)
 
-    def assert_kit_gone_but(self, root, stays):
+    def assert_kit_gone_but(self, root: Path, stays: str) -> None:
         for target in (SH, PS1, DOC, SETTINGS, ATTRIBUTES, ANCHOR, WORKSHOP, RECORDS):
             self.assertFalse((root / target).exists(), target)
         self.assertTrue((root / stays).is_dir())
@@ -817,10 +823,10 @@ class ProjectIsInput(Case):
         first, a folder below its top, the project alone, or no PATH at all, which a shell takes
         for the working directory. The copy holds a file that the bridge did not put there, so
         that the bridge asks git."""
-        for name, path, finds_git in (
-            ("the project and a folder in it come first", lambda root: os.pathsep.join([str(root), str(root / "tools"), os.curdir, "", base.ENV["PATH"]]), True),
-            ("nothing but the project", lambda root: os.pathsep.join([str(root), str(root / "tools")]), False),
-            ("no PATH at all", lambda root: None, False),
+        for name, path, finds_git in (  # a lambda takes no annotation  # pyright: ignore[reportUnknownVariableType]
+            ("the project and a folder in it come first", lambda root: os.pathsep.join([str(root), str(root / "tools"), os.curdir, "", base.ENV["PATH"]]), True),  # a lambda takes no annotation  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+            ("nothing but the project", lambda root: os.pathsep.join([str(root), str(root / "tools")]), False),  # a lambda takes no annotation  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+            ("no PATH at all", lambda root: None, False),  # a lambda takes no annotation  # pyright: ignore[reportUnknownLambdaType]
         ):
             with self.subTest(name):
                 root, _ = self.bridged()
@@ -835,7 +841,7 @@ class ProjectIsInput(Case):
                         self.write(folder, program + ".cmd", '@echo ran> "%s"\r\n' % marker)
                 env = {key: value for key, value in base.ENV.items() if key != "PATH"}
                 if path(root) is not None:
-                    env["PATH"] = path(root)
+                    env["PATH"] = cast(str, path(root))
                 report = self.run_uninstaller(root, env=env, cwd=root)
                 self.assertEqual(report["outcome"], "uninstalled")
                 self.assertFalse(marker.exists(), "a program of the project was started")
@@ -989,7 +995,7 @@ class Blockers(Case):
             os.chmod(root / SETTINGS, stat.S_IREAD)
             self.addCleanup(os.chmod, root / SETTINGS, stat.S_IWRITE | stat.S_IREAD)
         else:
-            if os.geteuid() == 0:
+            if os.geteuid() == 0:  # Windows does not get here  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
                 self.skipTest("root may write everywhere")
             os.chmod(root / ".claude", 0o555)
             self.addCleanup(os.chmod, root / ".claude", 0o755)
@@ -1055,7 +1061,7 @@ class Blockers(Case):
 
     @unittest.skipIf(WINDOWS, "Windows has no mode that keeps a folder's owner out of it")
     def test_a_folder_that_nobody_may_look_into(self):
-        if os.geteuid() == 0:
+        if os.geteuid() == 0:  # Windows does not get here  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
             self.skipTest("root may look everywhere")
         with self.subTest("a skill folder of the project's own: it is no copy, and the bridge goes"):
             root, _ = self.bridged()
@@ -1163,7 +1169,7 @@ class Gitignore(Case):
     RULES = b"node_modules/\r\n.claude/\r\n*.log\r\n"
     FIXED = b"node_modules/\r\n**/.claude/*\r\n!/.claude/settings.json\r\n!/.claude/hooks/\r\n!/.claude/skills/\r\n*.log\r\n"
 
-    def fixed(self):
+    def fixed(self) -> Path:
         root = self.project()
         self.write(root, ".gitignore", self.RULES)
         self.run_installer(root, "--fix-gitignore")
@@ -1223,17 +1229,17 @@ class Gitignore(Case):
 
 @unittest.skipUnless(shutil.which("svn") and shutil.which("svnadmin"), "no svn and svnadmin here")
 class Subversion(Case):
-    def working_copy(self):
+    def working_copy(self) -> Path:
         folder = self.folder("svn")
         tool("svnadmin", "create", str(folder / "repo"))
         tool("svn", "checkout", "-q", "--non-interactive", (folder / "repo").as_uri(), str(folder / "wc"))
         return folder / "wc"
 
-    def svn(self, root, *arguments):
+    def svn(self, root: Path, *arguments: str) -> str:
         return tool("svn", "--non-interactive", *arguments, cwd=root)
 
-    def status(self, root):
-        found = {}
+    def status(self, root: Path) -> dict[str, str]:
+        found: dict[str, str] = {}
         for line in self.svn(root, "status").splitlines():
             found[line[8:].strip().replace("\\", "/")] = line[:2].strip()
         return found
@@ -1322,10 +1328,10 @@ class Subversion(Case):
         """svn can know more in a folder than the disk holds. To delete such a folder in svn would
         take the project's own files out of the repository with the commit that the report asks
         for."""
-        for name, own, prepare, kept in (
-            ("a folder that this working copy leaves out", ".claude/commands/own.md", lambda root: self.svn(root, "update", "-q", "--set-depth", "exclude", ".claude/commands"), ".claude"),
-            ("a folder that this working copy holds in part", ".claude/skills/own/SKILL.md", lambda root: self.svn(root, "update", "-q", "--set-depth", "empty", ".claude/skills"), ".claude/skills"),
-            ("a file that is missing on the disk", ".claude/hooks/own.txt", lambda root: (root / ".claude" / "hooks" / "own.txt").unlink(), ".claude/hooks"),
+        for name, own, prepare, kept in (  # a lambda takes no annotation  # pyright: ignore[reportUnknownVariableType]
+            ("a folder that this working copy leaves out", ".claude/commands/own.md", lambda root: self.svn(root, "update", "-q", "--set-depth", "exclude", ".claude/commands"), ".claude"),  # a lambda takes no annotation  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+            ("a folder that this working copy holds in part", ".claude/skills/own/SKILL.md", lambda root: self.svn(root, "update", "-q", "--set-depth", "empty", ".claude/skills"), ".claude/skills"),  # a lambda takes no annotation  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+            ("a file that is missing on the disk", ".claude/hooks/own.txt", lambda root: (root / ".claude" / "hooks" / "own.txt").unlink(), ".claude/hooks"),  # a lambda takes no annotation  # pyright: ignore[reportUnknownLambdaType, reportUnknownMemberType]
         ):
             with self.subTest(name):
                 root = self.working_copy()
@@ -1385,8 +1391,8 @@ class Subversion(Case):
         self.run_installer(root)
         self.svn(root, "commit", "-q", "-m", "kit")
 
-        def too_old(uninstaller):
-            uninstaller.svn_ask = lambda *arguments: (1, "", "svn: E155021: This client is too old to work with the working copy")
+        def too_old(uninstaller: Any) -> None:
+            uninstaller.svn_ask = lambda *arguments: (1, "", "svn: E155021: This client is too old to work with the working copy")  # a lambda takes no annotation  # pyright: ignore[reportUnknownLambdaType]
 
         code, report = self.inside(root, too_old)
         self.assertEqual((code, report["outcome"]), (3, "incomplete"), report)
@@ -1417,9 +1423,9 @@ class Subversion(Case):
         self.run_installer(root)
         self.svn(root, "commit", "-q", "-m", "kit")
 
-        def locked(uninstaller):
+        def locked(uninstaller: Any) -> None:
             ask = uninstaller.svn_ask
-            uninstaller.svn_ask = lambda *arguments: (1, "", "svn: E155004: working copy locked") if arguments[0] == "delete" else ask(*arguments)
+            uninstaller.svn_ask = lambda *arguments: (1, "", "svn: E155004: working copy locked") if arguments[0] == "delete" else ask(*arguments)  # a lambda takes no annotation  # pyright: ignore[reportUnknownLambdaType]
 
         code, report = self.inside(root, locked)
         self.assertEqual((code, report["outcome"]), (3, "incomplete"), report)
@@ -1436,11 +1442,11 @@ class SessionThatWasRunning(Case):
     """A session that started before the removal still holds the bridge's hooks. They must do
     nothing now: a guard that failed would refuse every Write of that session."""
 
-    def hook(self, argv, root, event):
+    def hook(self, argv: list[str], root: Path, event: dict[str, Any]) -> tuple[int, str, str]:
         done = subprocess.run(argv, cwd=root, env=dict(base.ENV, CLAUDE_PROJECT_DIR=str(root)), input=json.dumps(event).encode(), capture_output=True, timeout=300)
         return done.returncode, done.stdout.decode("utf-8", "replace"), done.stderr.decode("utf-8", "replace")
 
-    def check(self, shell):
+    def check(self, shell: list[str]) -> None:
         root, before = self.bridged()
         commands = {event: [hook["command"] for group in groups for hook in group["hooks"]] for event, groups in base.KIT_HOOKS.items()}
         self.run_uninstaller(root)
@@ -1500,7 +1506,7 @@ class WithoutGitBash(Case):
         root, before = self.bridged()
         powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
 
-        def no_git_bash(uninstaller):
+        def no_git_bash(uninstaller: Any) -> None:
             uninstaller.hook_shell = lambda: ("powershell", str(powershell))
 
         code, report = self.inside(root, no_git_bash)

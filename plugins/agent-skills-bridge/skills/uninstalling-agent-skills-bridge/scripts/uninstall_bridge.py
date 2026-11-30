@@ -50,6 +50,9 @@ BY_HAND = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 # python3.12 for example. The uninstaller looks for that one and goes on with it, so that whoever
 # started it need not know the name. The installer of the same plugin does the same, with the same
 # functions: a test holds the two files to the same code.
+#
+# The annotations of the signatures in this part are strings: an old Python evaluates them when it
+# defines the function, and list[str] is an error before Python 3.9, as str | None is before 3.10.
 
 STARTED_BY = "ASB_UNINSTALLER_STARTED_BY"  # tells the newer Python which version started the uninstaller
 VERSIONED = re.compile(r"python3\.(\d{1,3})")
@@ -58,7 +61,7 @@ PROBE = "import os, sys; print('%d.%d.%d %s %s' % (tuple(sys.version_info[:4]) +
 PROBE_TIMEOUT = 30
 
 
-def named_project(arguments):
+def named_project(arguments: "list[str]") -> "str | None":
     """The folder that --project names on a command line, or None. The last one counts, as it does
     for the parser."""
     named = None
@@ -70,7 +73,7 @@ def named_project(arguments):
     return named
 
 
-def same_folder(one, other):
+def same_folder(one: "str | os.PathLike[str]", other: "str | os.PathLike[str]") -> bool:
     """True when two paths name the same folder. The file system is asked, because a folder has
     more than one spelling: through a link, in another letter case, as a short name on Windows."""
     try:
@@ -79,7 +82,7 @@ def same_folder(one, other):
         return os.path.normcase(os.path.abspath(one)) == os.path.normcase(os.path.abspath(other))
 
 
-def pythons_on_path(avoid=()):
+def pythons_on_path(avoid: "tuple[str | None, ...]" = ()) -> "list[list[str]]":
     """The commands on PATH that may start another Python, best first: python3.<n> from the highest
     n down, then python3, then python, then the py launcher on Windows. Each is a list to start a
     process with. Only PATH entries that are absolute folders are searched, and never a folder in
@@ -87,7 +90,7 @@ def pythons_on_path(avoid=()):
     windows = os.name == "nt"
     avoided = [folder for folder in avoid if folder]
     seen = set([os.path.normcase(os.path.abspath(sys.executable or os.curdir))])  # the Python that runs this
-    found = []
+    found: list[tuple[tuple[int, int], int, list[str]]] = []
     for folder in os.environ.get("PATH", "").split(os.pathsep):
         folder = folder.strip('"')
         if not os.path.isabs(folder) or any(same_folder(folder, input_folder) for input_folder in avoided):
@@ -122,7 +125,7 @@ def pythons_on_path(avoid=()):
     return [command for _, _, command in sorted(found)]
 
 
-def version_of(command):
+def version_of(command: "list[str]") -> "tuple[tuple[int, ...], str, str] | None":
     """What a command answers when asked for its Python version and the system it is built for, as
     ((3, 12, 4), "final", "nt"). None when it does not start, does not answer in time or is no
     Python 3: PATH holds placeholders that only offer to install Python, and wrappers whose
@@ -145,11 +148,11 @@ def version_of(command):
     return tuple(int(number) for number in match.group(1, 2, 3)), match.group(4), match.group(5)
 
 
-def go_on_with_a_newer_python():
+def go_on_with_a_newer_python() -> int:
     """Start the uninstaller again with a Python on PATH that is new enough, and return its exit
     code. Where there is none, say so in a report and return EXIT_PYTHON."""
     arguments = sys.argv[1:]
-    looked_at = []
+    looked_at: list[str] = []
     chosen = None
     commands = []
     if not os.environ.get(STARTED_BY):  # a Python that was handed the uninstaller hands it to no third one
@@ -206,7 +209,12 @@ import stat
 import tempfile
 import time
 from pathlib import Path
+from typing import Any, NoReturn, cast
 from xml.etree import ElementTree
+
+# A value of a JSON text. Unlike Any, it lets isinstance() tell the type checker what a dict or a
+# list holds.
+JSON = dict[str, Any] | list[Any] | str | int | float | bool | None
 
 WINDOWS = os.name == "nt"
 # The endings of the programs that Windows starts by itself. PATHEXT names more, such as .VBS.
@@ -267,7 +275,7 @@ STOP_TIMEOUT = 15
 LOCK_LIFE = 120
 
 
-def inside(folder, parent):
+def inside(folder: str | Path, parent: str | Path) -> bool:
     """True when a folder is the other one or lies in it. The file system is asked at every step
     upwards, because a folder has more than one spelling: through a link, in another letter case,
     with a prefix such as \\\\?\\, or by the name of a share."""
@@ -283,7 +291,7 @@ def inside(folder, parent):
     return True
 
 
-def remove_folder(path):
+def remove_folder(path: Path) -> bool:
     """Delete a folder with all that is in it, a file that is read-only too. A link in it is
     unlinked and never followed. Returns True when the folder is gone."""
     for folder, folders, files in os.walk(path, topdown=False):
@@ -310,12 +318,12 @@ def remove_folder(path):
     return not os.path.lexists(path)
 
 
-def lf(data):
+def lf(data: bytes) -> bytes:
     """The bytes with LF line ends. The bridge's scripts are written that way."""
     return data.replace(b"\r\n", b"\n")
 
 
-def is_link(path):
+def is_link(path: str | Path) -> bool:
     """True for a symbolic link and for a Windows junction. A OneDrive placeholder is neither."""
     try:
         info = os.lstat(path)
@@ -327,7 +335,7 @@ def is_link(path):
     return getattr(info, "st_reparse_tag", 0) in links
 
 
-def locate(name, project=None):
+def locate(name: str, project: str | Path | None = None) -> str | None:
     """Absolute path of a program on PATH. Only PATH entries that are absolute folders are
     searched, and never the working directory or the project's top folder: the project is input.
     shutil.which() does not do for this. On Windows before Python 3.12 it looks into the working
@@ -360,15 +368,17 @@ class Job:
     has started the real shell before a job could be made for it."""
 
     SUSPENDED = 0x00000004  # CREATE_SUSPENDED, which subprocess has no name for
+    kernel32: Any  # ctypes.WinDLL or None; the type has no name here, where ctypes is not imported
+    handle: int | None
 
-    def __init__(self, process):
+    def __init__(self, process: subprocess.Popen[bytes]) -> None:
         self.kernel32 = self.handle = None
         self.let_run = False  # whether the suspended program runs now
         try:
             import ctypes
             from ctypes import wintypes
 
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
             kernel32.CreateJobObjectW.restype = wintypes.HANDLE
             kernel32.CreateJobObjectW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
             kernel32.OpenProcess.restype = wintypes.HANDLE
@@ -379,7 +389,7 @@ class Job:
             kernel32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
             kernel32.CloseHandle.restype = wintypes.BOOL
             kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
-            ntdll = ctypes.WinDLL("ntdll")
+            ntdll = getattr(ctypes, "WinDLL")("ntdll")
             ntdll.NtResumeProcess.restype = ctypes.c_long
             ntdll.NtResumeProcess.argtypes = (wintypes.HANDLE,)
             # The rights that the assignment asks for (PROCESS_SET_QUOTA, PROCESS_TERMINATE) and the
@@ -399,23 +409,23 @@ class Job:
         except Exception:  # no ctypes: run() starts the program again, the plain way
             pass
 
-    def end(self):
+    def end(self) -> bool:
         """End every program in the job. False when there is no job or Windows refuses."""
         return self.handle is not None and bool(self.kernel32.TerminateJobObject(self.handle, 1))
 
-    def close(self):
+    def close(self) -> None:
         """Let go of the job. Programs in it go on running."""
         if self.handle is not None:
             self.kernel32.CloseHandle(self.handle)
             self.handle = None
 
 
-def run(argv, cwd, timeout=TOOL_TIMEOUT, env=None, feed=None):
+def run(argv: list[str], cwd: str, timeout: int = TOOL_TIMEOUT, env: dict[str, str] | None = None, feed: bytes | None = None) -> tuple[int | None, str, str]:
     """Run a program that cannot prompt: its input is `feed`, or nothing. Returns (exit code or
     None, stdout, stderr). A program that does not answer in time is ended, and the wait is over
     soon after `timeout`, whatever the programs do that it has started."""
 
-    def start(flags=0):
+    def start(flags: int = 0) -> subprocess.Popen[bytes]:
         return subprocess.Popen(
             argv,
             cwd=cwd,
@@ -458,7 +468,7 @@ def run(argv, cwd, timeout=TOOL_TIMEOUT, env=None, feed=None):
     return process.returncode, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
 
 
-def stop(process, job=None):
+def stop(process: subprocess.Popen[bytes], job: Job | None = None) -> None:
     """End a program that did not answer, and wait for nothing beyond STOP_TIMEOUT.
 
     subprocess.run() does not do for this on Windows: it ends the program and then waits until the
@@ -506,19 +516,19 @@ class Changes:
     """The file changes of one removal: files written anew and files deleted. Either all of them
     stay, or none does. Every file is copied to a folder outside the project before it is touched."""
 
-    def __init__(self, root):
+    def __init__(self, root: Path) -> None:
         self.root = root
-        self.backups = None  # a folder outside the project, made when the first file is changed
-        self.done = []  # (path, the target of the link that was there, or None for a file)
-        self.left = []  # what undo() could not put back
+        self.backups: Path | None = None  # a folder outside the project, made when the first file is changed
+        self.done: list[tuple[str, str | None]] = []  # (path, the target of the link that was there, or None for a file)
+        self.left: list[str] = []  # what undo() could not put back
 
-    def backups_shown(self):
+    def backups_shown(self) -> str | None:
         """The backup folder under the name that other programs find it by, or None when this run
         changed no file. A Python from the Microsoft Store keeps what it writes below AppData,
         the temp folder included, in a place of its own, and only the real path leads there."""
         return None if self.backups is None else os.path.realpath(self.backups)
 
-    def keep(self, rel):
+    def keep(self, rel: str) -> None:
         """Copy the file to the backup folder as it is now."""
         if self.backups is None:
             self.backups = Path(tempfile.mkdtemp(prefix="agent-skills-bridge-removed-"))
@@ -526,7 +536,7 @@ class Changes:
         copy_to.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(self.root / rel, copy_to)
 
-    def draft(self, target, mode=0o600):
+    def draft(self, target: Path, mode: int = 0o600) -> str:
         """A new, empty file next to the target. It is written and then moved over the target, so
         that no reader ever sees half a file. Its name is made up and the file is created in one
         step that fails where the name is taken: whatever the project holds next to the target, a
@@ -549,7 +559,7 @@ class Changes:
             return name
         raise FileExistsError(errno.EEXIST, "No name is free for a draft of the file", str(target))
 
-    def drop(self, draft):
+    def drop(self, draft: str) -> None:
         """Take away a draft that was not moved. It is this run's own file, read-only or not."""
         if os.path.lexists(draft):
             try:
@@ -558,7 +568,7 @@ class Changes:
             except OSError:
                 pass
 
-    def write(self, rel, data):
+    def write(self, rel: str, data: bytes) -> None:
         target = self.root / rel
         self.keep(rel)
         draft = self.draft(target)
@@ -571,7 +581,7 @@ class Changes:
         finally:
             self.drop(draft)
 
-    def delete(self, rel):
+    def delete(self, rel: str) -> None:
         target = self.root / rel
         if is_link(target):  # the link goes, and what it leads to is not touched
             self.done.append((rel, os.readlink(target)))
@@ -586,9 +596,9 @@ class Changes:
         # write over such a file either, and whoever set the mark may have meant it.
         target.unlink()
 
-    def undo(self):
+    def undo(self) -> list[str]:
         """Put every file back. Returns what could not be put back."""
-        failed = []
+        failed: list[str] = []
         for rel, link in reversed(self.done):
             target = self.root / rel
             try:
@@ -596,7 +606,7 @@ class Changes:
                     if not is_link(target):
                         os.symlink(link, target)
                     continue
-                kept = self.backups / rel
+                kept = cast(Path, self.backups) / rel
                 if os.path.isfile(target) and not is_link(target) and target.read_bytes() == kept.read_bytes():
                     continue  # the change never got there
                 # The way back is the way in: a draft, moved over the target. A copy into the
@@ -614,37 +624,41 @@ class Changes:
         return failed
 
 
-def of_bridge(hook):
+def of_bridge(hook: JSON) -> bool:
     """True for a hook entry whose command names one of the bridge's scripts."""
     return isinstance(hook, dict) and isinstance(hook.get("command"), str) and BRIDGE_MARK in hook["command"]
 
 
-def bridge_commands(settings):
+def bridge_commands(settings: JSON) -> list[str]:
     """The commands of the bridge's hook entries in a settings object."""
-    hooks = settings.get("hooks") if isinstance(settings, dict) else None
-    found = []
+    hooks: JSON = settings.get("hooks") if isinstance(settings, dict) else None
+    found: list[str] = []
+    groups: JSON
+    group: JSON
     for groups in (hooks.values() if isinstance(hooks, dict) else ()):
         for group in (groups if isinstance(groups, list) else ()):
-            entries = group.get("hooks") if isinstance(group, dict) else None
+            entries: JSON = group.get("hooks") if isinstance(group, dict) else None
             found += [hook["command"] for hook in (entries if isinstance(entries, list) else ()) if of_bridge(hook)]
     return found
 
 
-def strip_hooks(settings):
+def strip_hooks(settings: JSON) -> tuple[JSON, int]:
     """The settings without the bridge's hook entries, and the number of entries that went. The
     project's own hooks stay where they are. A group that held nothing else goes with its entry,
     then an event that held nothing else, then "hooks" itself. What this run did not empty stays,
     empty or not."""
-    hooks = settings.get("hooks") if isinstance(settings, dict) else None
+    hooks: JSON = settings.get("hooks") if isinstance(settings, dict) else None
     if not isinstance(hooks, dict):
         return settings, 0
     count = 0
-    events = {}
+    events: dict[str, JSON] = {}
+    groups: JSON
+    group: JSON
     for event, groups in hooks.items():
         if not isinstance(groups, list):
             events[event] = groups
             continue
-        kept = []
+        kept: list[JSON] = []
         went = 0
         for group in groups:
             if isinstance(group, dict) and isinstance(group.get("hooks"), list) and any(of_bridge(hook) for hook in group["hooks"]):
@@ -659,8 +673,8 @@ def strip_hooks(settings):
             events[event] = kept
     if not count:
         return settings, 0
-    stripped = {}
-    for key, value in settings.items():
+    stripped: dict[str, JSON] = {}
+    for key, value in cast(dict[str, Any], settings).items():
         if key != "hooks":
             stripped[key] = value
         elif events:
@@ -669,24 +683,24 @@ def strip_hooks(settings):
 
 
 class Uninstaller:
-    def __init__(self, args):
+    def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
-        self.root = None
-        self.above = None  # the top folder of the git repository, where the project is a folder inside it
-        self.git = None  # path of git when the project is a git work tree that git answers for
-        self.svn = None  # path of svn when the project is an svn working copy that svn answers for
-        self.svn_silent = None  # what svn said where it is there and does not answer for the working copy
-        self.held = {}  # for each of the kit's folders, whether it held anything before the removal
+        self.root: Path = None  # set by find_project()  # pyright: ignore[reportAttributeAccessIssue]
+        self.above: Path | None = None  # the top folder of the git repository, where the project is a folder inside it
+        self.git: str | None = None  # path of git when the project is a git work tree that git answers for
+        self.svn: str | None = None  # path of svn when the project is an svn working copy that svn answers for
+        self.svn_silent: str | None = None  # what svn said where it is there and does not answer for the working copy
+        self.held: dict[str, bool] = {}  # for each of the kit's folders, whether it held anything before the removal
         self.is_git = False
         self.is_svn = False
         self.linked = False  # the project is a linked git worktree
-        self.plan = []  # {"path", "action", "why", "data"}, and "folder" or "stray" for the two special kinds
-        self.marked = []  # the folders in .claude/skills that hold the .gitignore of a copy
+        self.plan: list[dict[str, Any]] = []  # {"path", "action", "why", "data"}, and "folder" or "stray" for the two special kinds
+        self.marked: list[str] = []  # the folders in .claude/skills that hold the .gitignore of a copy
         self.unguarded = False  # a hook entry goes that fails without the script: see next_steps
-        self.bridge = {}  # the bridge's scripts, by the kind of shell that runs them
-        self.changes = None
+        self.bridge: dict[str, bytes] = {}  # the bridge's scripts, by the kind of shell that runs them
+        self.changes: Changes | None = None
         self.swept = False  # whether the run got as far as telling svn and taking folders away
-        self.report = {
+        self.report: dict[str, Any] = {
             "outcome": None,
             "project": None,
             "vcs": [],
@@ -705,27 +719,27 @@ class Uninstaller:
 
     # -- reporting ---------------------------------------------------------------------------
 
-    def block(self, ident, message, fix, **more):
+    def block(self, ident: str, message: str, fix: str, **more: str) -> None:
         self.report["blockers"].append({"id": ident, "message": message, "fix": fix, **more})
 
-    def note(self, text):
+    def note(self, text: str) -> None:
         if text not in self.report["notes"]:
             self.report["notes"].append(text)
 
-    def problem(self, text):
+    def problem(self, text: str) -> None:
         self.report["problems"].append(text)
 
-    def step(self, rel, action, why, data=None, **kind):
+    def step(self, rel: str, action: str, why: str, data: bytes | None = None, **kind: bool) -> None:
         self.plan.append({"path": rel, "action": action, "why": why, "data": data, **kind})
 
-    def planned(self, *actions):
+    def planned(self, *actions: str) -> list[dict[str, Any]]:
         return [entry for entry in self.plan if entry["action"] in actions]
 
-    def changing(self):
+    def changing(self) -> list[dict[str, Any]]:
         """The files that this run writes anew or deletes."""
         return [entry for entry in self.planned("edit", "delete") if not entry.get("folder") and not entry.get("stray")]
 
-    def finish(self, outcome, code):
+    def finish(self, outcome: str, code: int) -> int:
         self.report["outcome"] = outcome
         self.report["files"] = [{key: entry[key] for key in ("path", "action", "why")} for entry in self.plan]
         if self.changes is not None and self.changes.backups is not None:
@@ -737,7 +751,7 @@ class Uninstaller:
 
     # -- the project and its version control ---------------------------------------------------
 
-    def keep_out_of_path(self, folder):
+    def keep_out_of_path(self, folder: Path) -> None:
         """Take every folder that lies in the project out of this run's PATH, and with it the
         working directory and every entry that is no absolute folder: whatever this run starts,
         it starts in the project, so such an entry counts from there. git, svn and the shell are
@@ -748,7 +762,7 @@ class Uninstaller:
         kept = [entry for entry in entries if os.path.isabs(entry) and not same_folder(entry, os.getcwd()) and not inside(entry, folder)]
         os.environ["PATH"] = os.pathsep.join(kept)
 
-    def find_project(self):
+    def find_project(self) -> None:
         given = self.args.project
         start = Path(os.path.abspath(given)) if given else Path.cwd()
         self.keep_out_of_path(start)
@@ -791,7 +805,7 @@ class Uninstaller:
         if given and top is not None and not same_folder(top, self.root):
             self.above = top
 
-    def detect_vcs(self):
+    def detect_vcs(self) -> None:
         root = str(self.root)
         git = locate("git", self.root)
         has_git_folder = any(os.path.lexists(folder / ".git") for folder in (self.root, *self.root.parents))
@@ -828,11 +842,11 @@ class Uninstaller:
                 break
         self.report["vcs"] = [name for name, there in (("git", self.is_git), ("svn", self.is_svn)) if there]
 
-    def ask_git(self, *arguments):
+    def ask_git(self, *arguments: str) -> tuple[int | None, str, str]:
         # core.fsmonitor names a program that git would start: the project is input, so it stays off.
-        return run([self.git, "-c", "core.fsmonitor=false", "-C", str(self.root), *arguments], cwd=str(self.root))
+        return run([cast(str, self.git), "-c", "core.fsmonitor=false", "-C", str(self.root), *arguments], cwd=str(self.root))
 
-    def check_readable(self):
+    def check_readable(self) -> None:
         """The kit's folders must let the uninstaller look into them. One that does not is a
         blocker: what of the bridge is in it, nobody can say."""
         for rel in (CLAUDE, HOOKS, SKILLS):
@@ -846,7 +860,7 @@ class Uninstaller:
             except OSError as error:
                 self.unreadable(rel, error)
 
-    def unreadable(self, rel, error):
+    def unreadable(self, rel: str, error: OSError) -> None:
         if not any(entry.get("path") == rel and entry["id"] == "cannot-read" for entry in self.report["blockers"]):
             self.block(
                 "cannot-read",
@@ -857,7 +871,7 @@ class Uninstaller:
 
     # -- the plan ------------------------------------------------------------------------------
 
-    def read(self, rel, quiet=False):
+    def read(self, rel: str, quiet: bool = False) -> bytes | None:
         """The file's bytes, or None when the project has no file of that name. A file that is
         there and cannot be read is a blocker, unless the caller only looks again (`quiet`)."""
         target = self.root / rel
@@ -870,7 +884,7 @@ class Uninstaller:
                 self.unreadable(rel, error)
             return None
 
-    def plan_settings(self, rel):
+    def plan_settings(self, rel: str) -> None:
         raw = self.read(rel)
         if raw is None:
             return
@@ -887,19 +901,19 @@ class Uninstaller:
             if named:
                 self.block("settings-unreadable", unreadable % "is not UTF-8 text", manual, path=rel)
             return
-        doubles = []
+        doubles: list[str] = []
 
-        def pairs(items):
+        def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
             keys = [key for key, _ in items]
             doubles.extend(key for key in set(keys) if keys.count(key) > 1)
             return dict(items)
 
-        def no_number(name):
+        def no_number(name: str) -> NoReturn:
             # Python reads NaN and Infinity where JSON has no such words, and Claude Code reads none.
             raise ValueError("%s is no JSON" % name)
 
         try:
-            settings = json.loads(text, object_pairs_hook=pairs, parse_constant=no_number) if text.strip() else {}
+            settings: JSON = json.loads(text, object_pairs_hook=pairs, parse_constant=no_number) if text.strip() else {}
         except (ValueError, RecursionError) as error:
             if named:
                 self.block("settings-unreadable", unreadable % ("is not valid JSON (%s)" % error), manual, path=rel)
@@ -948,7 +962,7 @@ class Uninstaller:
         newline = "\r\n" if "\r\n" in text else "\n"
         end = newline if text.endswith("\n") else ""
 
-        def dump(value):
+        def dump(value: JSON) -> str:
             body = json.dumps(value, indent=indent, ensure_ascii=text.isascii(), allow_nan=False)
             return ("\ufeff" if bom else "") + body.replace("\n", newline) + end
 
@@ -965,7 +979,7 @@ class Uninstaller:
             why += "; the file's layout changed too, because it was not laid out the way a JSON writer does it"
         self.step(rel, "edit", why, without)
 
-    def plan_kit_files(self):
+    def plan_kit_files(self) -> None:
         for rel, what in KIT_FILES:
             target = self.root / rel
             if is_link(target):
@@ -978,10 +992,10 @@ class Uninstaller:
         if os.path.isdir(workshop) and not is_link(workshop):
             self.step(WORKSHOP, "delete", "left behind by an uninstaller run that was stopped", stray=True)
 
-    def own_scripts(self):
+    def own_scripts(self) -> list[str]:
         """The shell scripts below .claude/hooks that are not the kit's. No link is followed."""
         kit = {rel for rel, _ in KIT_FILES}
-        found = []
+        found: list[str] = []
         waiting = [HOOKS]
         while waiting:
             rel = waiting.pop()
@@ -997,15 +1011,15 @@ class Uninstaller:
                     found.append(path)
         return sorted(found)
 
-    def plan_git_files(self):
+    def plan_git_files(self) -> None:
         """The two files that the installer adds for git: both go where they are the kit's, and
         stay where the project has made them its own."""
 
-        def rules(raw):
+        def rules(raw: bytes) -> list[str]:
             lines = [line.strip() for line in raw.decode("utf-8", "replace").splitlines()]
             return [line for line in lines if line and not line.startswith("#")]
 
-        def keeps_lf(rule):
+        def keeps_lf(rule: str) -> bool:
             return rule.split()[0] == "*.sh" and "eol=lf" in rule.split()
 
         raw = None if is_link(self.root / HOOKS) or is_link(self.root / GITATTRIBUTES) else self.read(GITATTRIBUTES)
@@ -1026,7 +1040,7 @@ class Uninstaller:
             elif b"agent-skills-bridge" in raw:
                 self.step(ANCHOR, "delete", "the kit's anchor: it held comments only, and kept the folder in every checkout for the bridge")
 
-    def is_marked(self, name):
+    def is_marked(self, name: str) -> bool:
         """True when the folder .claude/skills/<name> holds the .gitignore that the bridge writes
         into a copy."""
         ignore = self.root / SKILLS / name / ".gitignore"
@@ -1039,7 +1053,7 @@ class Uninstaller:
             return False
         return first.decode("utf-8", "replace").rstrip("\r\n") == COPY_MARK % name
 
-    def find_marked(self):
+    def find_marked(self) -> list[str]:
         skills = self.root / SKILLS
         if is_link(skills) or not os.path.isdir(skills):
             return []
@@ -1049,7 +1063,7 @@ class Uninstaller:
             return []
         return [name for name in names if os.path.isdir(skills / name) and not is_link(skills / name) and self.is_marked(name)]
 
-    def plan_copies(self):
+    def plan_copies(self) -> None:
         """The bridge's copies and records in .claude/skills. Its clean command deletes them, and
         it has work to do wherever the record folder is."""
         skills = self.root / SKILLS
@@ -1071,7 +1085,7 @@ class Uninstaller:
             why += "; %d folder%s there hold%s the mark of a copy: %s" % (count, "" if count == 1 else "s", "s" if count == 1 else "", ", ".join(self.marked))
         self.step(SKILLS, "clean", why)
 
-    def plan_gitignore(self):
+    def plan_gitignore(self) -> None:
         """Where the installer rewrote the rule that ignored the whole .claude folder, offer to put
         that rule back, and do it once the user agreed."""
         raw = None if is_link(self.root / ".gitignore") else self.read(".gitignore", quiet=True)
@@ -1102,7 +1116,7 @@ class Uninstaller:
             lines[index : index + 4] = [EVERYTHING[bare[index]] + ending]
         self.step(".gitignore", "edit", "put the rule back that ignores the whole .claude folder, in the place of the four lines that let the kit through (%s)" % where, b"".join(lines))
 
-    def plan_folders(self):
+    def plan_folders(self) -> None:
         """The folders that this run empties go too, the innermost first. A folder that holds
         anything else stays, and so does one that was empty before: nothing says whose it is.
         One empty folder does say so. In an svn working copy the installer makes .claude/skills,
@@ -1135,11 +1149,11 @@ class Uninstaller:
 
     # -- what svn knows ------------------------------------------------------------------------------
 
-    def svn_ask(self, *arguments):
-        code, out, err = run([self.svn, "--non-interactive", *arguments], cwd=str(self.root))
+    def svn_ask(self, *arguments: str) -> tuple[int | None, str, str]:
+        code, out, err = run([cast(str, self.svn), "--non-interactive", *arguments], cwd=str(self.root))
         return code, out, err.strip()
 
-    def svn_view(self):
+    def svn_view(self) -> dict[str, tuple[str, str]]:
         """What svn knows of .claude and of everything in it, as {path: (schedule, depth)}. The
         working copy is asked, not the repository. It names what the disk does not show: a file
         that is missing, a folder that this working copy leaves out (depth exclude) or holds in
@@ -1163,12 +1177,12 @@ class Uninstaller:
             for entry in entries
         }
 
-    def svn_ignores(self):
+    def svn_ignores(self) -> list[str]:
         """The rules of svn:ignore on .claude/skills, a folder that svn knows."""
         code, out, _ = self.svn_ask("propget", "svn:ignore", SKILLS)
         return [line.strip() for line in out.splitlines() if line.strip()] if code == 0 else []
 
-    def svn_knows_more(self, rel, view, going=()):
+    def svn_knows_more(self, rel: str, view: dict[str, tuple[str, str]], going: set[str] | tuple[str, ...] = ()) -> str | None:
         """Why a folder must stay although the disk shows nothing in it, or None. svn can know
         more in a folder than the disk holds: a file that is missing, a folder that this working
         copy leaves out, or one of which it holds a part only. To delete the folder in svn would
@@ -1186,7 +1200,7 @@ class Uninstaller:
             return None
         return "svn knows more in it than the disk holds: %s%s" % (", ".join(more[:3]), "" if len(more) <= 3 else " and %d more" % (len(more) - 3))
 
-    def added_for_the_kit(self, rel, view):
+    def added_for_the_kit(self, rel: str, view: dict[str, tuple[str, str]]) -> bool:
         """True for a folder that svn has scheduled to be added and in which it knows nothing
         else that stays. The installer scheduled such a folder on the way to the kit's files (svn
         add --parents). With the kit gone, nothing is left that svn should add it for."""
@@ -1194,7 +1208,7 @@ class Uninstaller:
             return False
         return not any(path.startswith(rel + "/") and schedule != "delete" for path, (schedule, _) in view.items())
 
-    def check_links(self):
+    def check_links(self) -> None:
         """Nothing is written or deleted through a link: a plan that would do so is a blocker."""
         touched = [entry["path"] for entry in self.planned("edit", "delete", "clean")]
         for rel in (CLAUDE, HOOKS):
@@ -1209,9 +1223,9 @@ class Uninstaller:
                 )
                 return
 
-    def load_bridge(self):
+    def load_bridge(self) -> None:
         """Read the bridge's scripts from the installing skill next to this one."""
-        missing = []
+        missing: list[str] = []
         for kind, name in BRIDGE_SCRIPTS.items():
             try:
                 self.bridge[kind] = lf((BRIDGE / name).read_bytes())
@@ -1230,7 +1244,7 @@ class Uninstaller:
 
     # -- changing the project ------------------------------------------------------------------------
 
-    def apply(self):
+    def apply(self) -> None:
         """Write and delete the kit's files. From here on the hooks of a session that is still
         running find no script, and do nothing."""
         for entry in self.plan:
@@ -1246,10 +1260,10 @@ class Uninstaller:
         except OSError as error:
             self.give_up(
                 "write-failed",
-                "Could not %s %s: %s." % ("delete" if entry["data"] is None else "write", entry["path"], error.strerror or error),
+                "Could not %s %s: %s." % ("delete" if entry["data"] is None else "write", entry["path"], error.strerror or error),  # only a write or a delete raises OSError, and then there is an entry  # pyright: ignore[reportPossiblyUnboundVariable]
                 "Free the file or the folder (is it open in a program, or read-only?), then run the uninstaller again.",
             )
-        wrong = []
+        wrong: list[str] = []
         for entry in self.changing():
             target = self.root / entry["path"]
             if entry["data"] is None and os.path.lexists(target):
@@ -1259,22 +1273,22 @@ class Uninstaller:
         if wrong:
             self.give_up("check-failed", "The files were changed, but a check of them failed: %s" % " ".join(wrong), "Repair what the message names, then run the uninstaller again.")
 
-    def give_up(self, ident, message, fix, put_back=" Everything was put back as it was."):
-        left = self.changes.undo()
+    def give_up(self, ident: str, message: str, fix: str, put_back: str = " Everything was put back as it was.") -> NoReturn:
+        left = cast(Changes, self.changes).undo()
         if left:
-            kept = self.changes.backups_shown()  # None where no file was copied
+            kept = cast(Changes, self.changes).backups_shown()  # None where no file was copied
             self.problem(message)
             self.problem("These files could not be put back as they were: %s.%s" % ("; ".join(left), " Their earlier versions are in %s." % kept if kept else ""))
             raise Blocked(False)
         self.block(ident, message + put_back, fix)
         raise Blocked(True)
 
-    def hook_shell(self):
+    def hook_shell(self) -> tuple[str, str | None]:
         """The shell that Claude Code runs this project's hooks in, as (kind, program): Git Bash
         on Windows where there is one, PowerShell otherwise, /bin/sh everywhere else."""
         if os.name != "nt":
             return ("sh", "/bin/sh") if os.path.exists("/bin/sh") else ("sh", locate("sh", self.root))
-        candidates = []
+        candidates: list[Path] = []
         if os.environ.get("CLAUDE_CODE_GIT_BASH_PATH"):
             candidates.append(Path(os.environ["CLAUDE_CODE_GIT_BASH_PATH"]))
         for variable in ("ProgramFiles", "ProgramFiles(x86)"):
@@ -1291,7 +1305,7 @@ class Uninstaller:
             return "powershell", str(system)
         return "powershell", locate("powershell", self.root) or locate("pwsh", self.root)
 
-    def environment(self):
+    def environment(self) -> dict[str, str]:
         """The environment for the bridge's script: without ASB_CMD, which would make the run a
         hook's, and with a PATH that names absolute folders only, and none that is the working
         directory or lies in the project. The script finds git, svn and every tool it starts by
@@ -1306,7 +1320,7 @@ class Uninstaller:
         environment["PATH"] = os.pathsep.join(kept)
         return environment
 
-    def clean(self):
+    def clean(self) -> None:
         """Run the bridge's clean command, which deletes its copies and its records. The script
         lies in a folder of the project for this one run, because it takes the project from its
         own place."""
@@ -1366,7 +1380,7 @@ class Uninstaller:
 
     # -- svn, and the folders that are empty now -------------------------------------------------------
 
-    def svn_do(self, *arguments):
+    def svn_do(self, *arguments: str) -> bool:
         """Take a step in svn, or name it in a dry run. False when svn refused."""
         line = "svn " + " ".join(arguments)
         if not self.args.dry_run:
@@ -1377,7 +1391,7 @@ class Uninstaller:
         self.report["vcs_steps"].append(line)
         return True
 
-    def sweep(self):
+    def sweep(self) -> None:
         """Tell svn about the files that went, take away the folders that are empty now, and take
         the bridge's rule out of svn:ignore. Nothing is committed. A dry run names the steps."""
         self.swept = True
@@ -1473,13 +1487,13 @@ class Uninstaller:
         if self.svn and not refused:
             self.svn_ignore(view)
 
-    def svn_forgets(self, view, rel):
+    def svn_forgets(self, view: dict[str, tuple[str, str]], rel: str) -> None:
         """Mark a folder, and all that svn knows in it, as scheduled to go."""
         for path in view:
             if path == rel or path.startswith(rel + "/"):
                 view[path] = ("delete", view[path][1])
 
-    def svn_ignore(self, view):
+    def svn_ignore(self, view: dict[str, tuple[str, str]]) -> None:
         """Where .claude/skills stays in svn, its svn:ignore loses the rule that the bridge needed.
         A value with rules of the project's own next to it is left as it is, and named."""
         if view.get(SKILLS, ("delete",))[0] == "delete":
@@ -1496,9 +1510,9 @@ class Uninstaller:
 
     # -- checking, and what is left to do -------------------------------------------------------------
 
-    def verify(self):
+    def verify(self) -> list[str]:
         """What is still there of the bridge after the removal, as a list of findings."""
-        wrong = []
+        wrong: list[str] = []
         for rel in SETTINGS:
             raw = self.read(rel, quiet=True)
             try:
@@ -1520,7 +1534,7 @@ class Uninstaller:
             )
         return wrong
 
-    def name_leftovers(self):
+    def name_leftovers(self) -> None:
         """Name the folders that still hold the mark of a copy. The bridge's clean command has
         named the ones it left alone; the others are in no record of the bridge."""
         said = " ".join(self.report["notes"])
@@ -1533,7 +1547,7 @@ class Uninstaller:
                 "the folder from git." % name
             )
 
-    def next_steps(self):
+    def next_steps(self) -> None:
         steps = self.report["next_steps"]
         message = "Remove agent-skills-bridge"
         if self.git:
@@ -1541,7 +1555,7 @@ class Uninstaller:
             # ls-files names a path as it was asked for, from the project's folder. status would
             # name it from the top of the repository, which a project in a folder below is not.
             code, out, _ = self.ask_git("ls-files", "-z", "--modified", "--deleted", "--", *paths) if paths else (1, "", "")
-            changed = set(out.split("\0")) if code == 0 else set()
+            changed: set[str] = set(out.split("\0")) if code == 0 else set()
             tracked = [path for path in paths if path in changed]
             if tracked:
                 steps.append(
@@ -1594,7 +1608,7 @@ class Uninstaller:
 
     # -- the whole run -------------------------------------------------------------------------------
 
-    def uninstall(self):
+    def uninstall(self) -> int:
         self.find_project()
         self.detect_vcs()
         self.check_readable()
@@ -1641,9 +1655,9 @@ class Uninstaller:
         return self.finish("uninstalled", EXIT_OK)
 
 
-def render(report):
+def render(report: dict[str, JSON]) -> str:
     """The report as JSON with one line for each file, step and message: short enough to read."""
-    parts = []
+    parts: list[str] = []
     for key, value in report.items():
         if isinstance(value, list) and value and key != "vcs":
             items = ",\n".join("    " + json.dumps(item, ensure_ascii=False) for item in value)
@@ -1657,15 +1671,15 @@ class Arguments(argparse.ArgumentParser):
     """A parser that reports wrong arguments the way the uninstaller reports everything else: as a
     JSON object on stdout."""
 
-    def error(self, message):
+    def error(self, message: str) -> NoReturn:
         print(render({"outcome": "wrong arguments", "message": message, "usage": " ".join(self.format_usage().split()[1:])}))
         sys.exit(EXIT_USAGE)
 
 
-def main():
+def main() -> int:
     for stream in (sys.stdout, sys.stderr):  # a pipe on Windows is not UTF-8 before Python 3.15
         if stream is not None:  # a stream that the caller closed
-            stream.reconfigure(encoding="utf-8", errors="replace")
+            stream.reconfigure(encoding="utf-8", errors="replace")  # the stubs call the two streams TextIO, which has no reconfigure()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
     parser = Arguments(
         description="Uninstall the agent-skills-bridge kit from a project: the bridge's hook entries, its scripts, the copies it "
         "made in .claude/skills and its records. Everything else in the project stays. Prints a JSON report on stdout and nothing "
@@ -1673,7 +1687,7 @@ def main():
         epilog=EXIT_CODES,
         allow_abbrev=False,
     )
-    parser.color = False  # Python 3.14 and newer colour the help, even in a pipe where FORCE_COLOR is set
+    parser.color = False  # Python 3.14 and newer colour the help, even in a pipe where FORCE_COLOR is set  # pyright: ignore[reportAttributeAccessIssue]
     parser.add_argument("--project", metavar="FOLDER", help="the project's top folder (default: the top folder of the git repository around the working directory, or the working directory itself)")
     parser.add_argument("--dry-run", action="store_true", help="report what would be removed, and change nothing")
     parser.add_argument(RESTORE_FLAG, action="store_true", help="where the installer rewrote the rule in the project's .gitignore that ignored the whole .claude folder, put that rule back; only after the user agreed")
