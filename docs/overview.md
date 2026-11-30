@@ -1037,13 +1037,14 @@ with what it was before the installation, byte for byte. They cover:
 
 | Platform | Uninstaller tests | Installer tests |
 |---|---|---|
-| Windows 11, Python 3.11, Git Bash as the hook shell | 84 run, 4 skipped | 87 run, 3 skipped |
-| Windows 11, Python 3.14 | 84 run, 4 skipped | 87 run, 3 skipped |
-| Ubuntu 24.04 (WSL2), Python 3.12, dash, as a user | 84 run, 3 skipped | 87 run, 6 skipped |
-| Ubuntu 24.04 (WSL2), Python 3.12, dash, as root | 84 run, 5 skipped | 87 run, 7 skipped |
+| Windows 11, Python 3.11, Git Bash as the hook shell | 86 run, 4 skipped | 91 run, 4 skipped |
+| Windows 11, Python 3.14 | 86 run, 4 skipped | 91 run, 4 skipped |
+| Ubuntu 24.04 (WSL2), Python 3.12, dash, as a user | 86 run, 4 skipped | 91 run, 7 skipped |
+| Ubuntu 24.04 (WSL2), Python 3.12, dash, as root | 86 run, 6 skipped | 91 run, 8 skipped |
 
 Every test that ran passed. A case that needs something the system lacks is skipped: on Windows a
-link to a file and what depends on the mode of a file or a folder, in WSL the PowerShell cases,
+link to a file and what depends on the mode of a file or a folder, in WSL what only Windows has
+(PowerShell, Git Bash, a folder that takes no new file) and the check with the `claude` program,
 and for root the cases in which a file must refuse a change.
 
 The installer and the uninstaller are each one file that stands alone, as a skill's script should
