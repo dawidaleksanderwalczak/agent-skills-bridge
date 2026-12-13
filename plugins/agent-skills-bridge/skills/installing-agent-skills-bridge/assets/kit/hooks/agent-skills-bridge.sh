@@ -16,7 +16,8 @@
 # AGENT_SKILLS_BRIDGE=off makes sync, session and guard do nothing.
 #
 # Hooks dot-source this file with ASB_CMD set, so no second shell starts. When nothing changed it
-# starts no process at all: on Windows each process can cost the better part of a second. It runs in
+# starts one process, a diff of every skill with its copy: on Windows each process can cost the
+# better part of a second. A skill whose copy differs in any byte is copied again, whole. It runs in
 # POSIX sh: dash (Ubuntu), bash 3.2 (macOS), Git Bash (Windows), BusyBox ash (Alpine), and in zsh.
 # agent-skills-bridge.ps1 does the same job where Claude Code runs hooks in PowerShell (Windows
 # without Git Bash). Keep both in step.
@@ -59,9 +60,6 @@ state=$dst/.agent-skills-bridge # the bridge's records; like each copy, the fold
 manifest=$state/manifest
 stamp=$state/stamp
 lock=$state/lock
-now=$state/now # written to learn what time it is: see old_news
-seen=          # the record of the times ahead of the clock in the skill at hand: see old_news
-drop=          # records to delete when the sync ends: see note_ahead
 notes=
 changed=0
 nl='
@@ -251,87 +249,81 @@ read_manifest() {
   if [ "$seen" = 1 ]; then sform=new; elif [ "$lines" -gt 0 ]; then sform=old; else sform=cut; fi
 }
 
-# True when $1, which is not older than the stamp, has nothing new to say all the same: its time
-# lies ahead of the clock, and the last copy of its skill saw a time as late as this one. An archive
-# or another machine's clock leaves such times, and no stamp is ever newer than they are, so they
-# would make every hook copy the skill again. The record is $seen, a file that note_ahead gave the
-# latest time in the skill. Without it the shell is not even asked what time it is. It cannot read
-# a clock, so it writes a file and takes that file's time, which is the clock of the file system,
-# as for the stamp. An entry that comes with a time later than the record is new. One that comes
-# with an earlier time ahead of the clock is copied once the clock has reached it.
-probed=0
-old_news() {
-  [ -f "$seen" ] || return 1
-  if [ "$probed" = 0 ]; then
-    probed=2 # no such file can be written: every entry counts as changed, as ever
-    if { : > "$now"; } 2> /dev/null; then probed=1; fi
-  fi
-  # A sync that ends takes the file away with its lock: then nothing is known, and the entry is new.
-  [ "$probed" = 1 ] && [ "$1" -nt "$now" ] && [ -e "$now" ] && [ ! "$1" -nt "$seen" ]
-}
-
-# True when $1, or anything under it, changed at or after the stamp (taken when the last sync began).
-# Follows links, as the copy does; past 16 levels (a link loop?) it answers "changed". A link to
-# nowhere has nothing to copy and counts for nothing: [ -nt ] would answer differently per shell.
-depth=0
-src_changed() {
-  [ "$stamp" -nt "$1" ] || old_news "$1" || return 0
-  [ -d "$1" ] || return 1
-  depth=$((depth + 1))
-  if [ "$depth" -gt 16 ]; then
-    depth=$((depth - 1))
+# Sets differ to the copies on record that are not the same as their skills, file for file and byte
+# for byte. One diff compares all of .agents/skills with all of .claude/skills: file times would
+# miss a file that is put in place with an older time, and a clock or a folder listing can lie.
+# diff follows links, as the copy does. A file that diff cannot read differs: a program may hold it
+# open, and the copy cannot be what it should be. Counts for nothing: the .gitignore that the bridge
+# writes at the top of a copy, and a link to nowhere in a skill, which has nothing to copy. GNU diff
+# writes "Only in .claude/skills/x: f", BusyBox "Only in .claude/skills: x/f", and both write an
+# error as "diff: <path>: <reason>". Without diff every copy counts as out of date, and nodiff is 1.
+# Sets dead to the links to nowhere that diff named, as paths in .agents/skills.
+compare_copies() {
+  [ -n "$managed" ] || return 0
+  if ! command -v diff > /dev/null 2>&1; then
+    differ=$managed
+    nodiff=1
     return 0
   fi
+  todo=$(LC_ALL=C diff -rq "$src" "$dst" 2>&1)$nl
+  while [ -n "$todo" ]; do
+    line=${todo%%"$nl"*}
+    todo=${todo#*"$nl"}
+    case $line in
+      'Only in '*)
+        p=${line#Only in }
+        p=${p%%': '*}/${p#*': '}
+        ;;
+      'File '* | 'Files '* | 'Binary files '*) p=$src/${line#*"$src/"} ;; # the skill's path comes first
+      *)
+        p=${line#*': '}
+        p=${p%': '*}
+        ;;
+    esac
+    case $p in
+      "$src/"*) r=${p#"$src/"} ;;
+      "$dst/"*) r=${p#"$dst/"} ;;
+      *) continue ;;
+    esac
+    n=${r%%/*}
+    has "$managed" "$n" || continue
+    has "$differ" "$n" && continue
+    [ "$p" != "$dst/$n/.gitignore" ] || continue
+    [ "$line" != "Files $src/$n/.gitignore and $dst/$n/.gitignore differ" ] || continue
+    if [ -L "$p" ] && [ ! -e "$p" ]; then
+      case $p in "$src/"*) dead="$dead ${p#"$src/"}" && continue ;; esac
+    fi
+    differ="$differ $n"
+  done
+  # BusyBox diff says nothing of a folder that only one side has. Where BusyBox is at hand, its
+  # diff may be the one, and the shell compares the names too: in milliseconds on Linux. On Windows,
+  # where this walk would take about a second, Git Bash has no BusyBox.
+  if [ -x /bin/busybox ] || [ -x /usr/bin/busybox ]; then
+    for n in $managed; do
+      if has "$src_names" "$n" && ! has "$differ" "$n" && names_differ "$src/$n" "$dst/$n"; then
+        differ="$differ $n"
+      fi
+    done
+  fi
+}
+
+# True when the folder $1 of a skill and the folder $2 of its copy do not hold the same names, each
+# a folder on both sides or on neither. Links in the skill are followed, as cp -L follows them, and a
+# link to nowhere counts for nothing. The walk goes no deeper than the copy, which holds no link.
+names_differ() {
   for e in "$1"/* "$1"/.[!.]* "$1"/..?*; do
-    if [ -e "$e" ] && src_changed "$e"; then
-      depth=$((depth - 1))
+    [ -e "$e" ] || continue
+    if [ -d "$e" ]; then
+      [ -d "$2/${e##*/}" ] && [ ! -L "$2/${e##*/}" ] || return 0
+      names_differ "$e" "$2/${e##*/}" && return 0
+    elif [ -d "$2/${e##*/}" ] || [ ! -e "$2/${e##*/}" ] || [ -L "$2/${e##*/}" ]; then
       return 0
     fi
   done
-  depth=$((depth - 1))
-  return 1
-}
-
-# Sets nw to whichever has the latest time: $nw, $1, or an entry under $1. Follows links as far as
-# src_changed does.
-newest() {
-  [ ! "$1" -nt "$nw" ] || nw=$1
-  [ -d "$1" ] || return 0
-  depth=$((depth + 1))
-  if [ "$depth" -le 16 ]; then
-    for e in "$1"/* "$1"/.[!.]* "$1"/..?*; do
-      [ ! -e "$e" ] || newest "$e"
-    done
-  fi
-  depth=$((depth - 1))
-}
-
-# For the skills in the arguments, which this sync is about to copy: puts on record how late the
-# times in a skill are, where one lies ahead of the clock (see old_news). The clock is the stamp of
-# this sync, which waits in the lock folder since the sync began. The record is a file that gets
-# the time of the latest entry, with one process for each such skill, and none where no time lies
-# ahead. A record that is of no use any more goes with the lock: see acquire_lock.
-note_ahead() {
-  for n in ${1+"$@"}; do
-    nw=$src/$n
-    newest "$src/$n"
-    if [ "$nw" -nt "$lock/stamp" ]; then
-      touch -r "$nw" "$state/ahead.$n" 2> /dev/null
-      # A touch that keeps a time less exactly than the shell compares it leaves the entry newer
-      # than its record. Such a record is of no use, and every hook copies the skill, as before.
-      [ ! "$nw" -nt "$state/ahead.$n" ] || drop="$drop $state/ahead.$n"
-    elif [ -e "$state/ahead.$n" ]; then
-      drop="$drop $state/ahead.$n"
+  for e in "$2"/* "$2"/.[!.]* "$2"/..?*; do
+    if [ -e "$e" ] || [ -L "$e" ]; then
+      [ -e "$1/${e##*/}" ] || [ "$e" = "$dst/$n/.gitignore" ] || return 0
     fi
-  done
-}
-
-# True when $1, or anything under it, changed after the manifest (written when the last sync ended).
-copy_changed() {
-  [ "$1" -nt "$manifest" ] && return 0
-  [ -d "$1" ] && [ ! -L "$1" ] || return 1
-  for e in "$1"/* "$1"/.[!.]* "$1"/..?*; do
-    if [ -e "$e" ] || [ -L "$e" ]; then copy_changed "$e" && return 0; fi
   done
   return 1
 }
@@ -415,8 +407,7 @@ plan() {
   gone=
   conflicts=
   adopted=
-  probed=0
-  fresh=1 # the last sync finished, so the stamp can be trusted
+  fresh=1 # the last sync finished, so its copies are whole
   # The stamp of a sync that has not ended holds text, and it is newer than the manifest.
   if [ ! -f "$stamp" ] || [ ! -f "$manifest" ] || [ -s "$stamp" ] || [ "$stamp" -nt "$manifest" ]; then fresh=0; fi
   # Records of an unfinished sync that the scripts of before wrote do not name the folders it may
@@ -424,12 +415,17 @@ plan() {
   if [ "$fresh" = 0 ] && { [ "$sform" = old ] || { [ ! -f "$stamp" ] && [ "$mline" = 0 ]; }; }; then
     doubt=$managed
   fi
+  # After an unfinished sync every copy is made again, so there is nothing to compare.
+  differ=
+  nodiff=0
+  dead=
+  [ "$fresh" = 0 ] || compare_copies
   for n in $src_names; do
     if has "$managed" "$n"; then
       wanted="$wanted $n"
-      seen=$state/ahead.$n
-      if [ "$fresh" = 0 ] || [ ! -d "$dst/$n" ] || [ -L "$dst/$n" ] ||
-        src_changed "$src/$n" || copy_changed "$dst/$n"; then stale="$stale $n"; fi
+      if [ "$fresh" = 0 ] || [ ! -d "$dst/$n" ] || [ -L "$dst/$n" ] || has "$differ" "$n" || ! ignore_kept "$n"; then
+        stale="$stale $n"
+      fi
     elif [ -e "$dst/$n" ] || [ -L "$dst/$n" ]; then
       if leftover "$n"; then
         wanted="$wanted $n"
@@ -654,9 +650,21 @@ remove_copies() {
 # The .gitignore of the copy of skill $1: it makes git ignore the whole copy, whatever the rules
 # in the folders above say, so the copy needs no line in a .gitignore that someone else owns. By its
 # first line the bridge knows the copy for its own later: see marked.
+ignore_why='# Git ignores the whole copy. Edit the original in .agents/skills.'
 copy_ignore_text() {
   mark_line "$1"
-  printf '%s\n' "$mark" '# Git ignores the whole copy. Edit the original in .agents/skills.' '*'
+  printf '%s\n' "$mark" "$ignore_why" '*'
+}
+
+# True when the copy of skill $1 still holds that file as the bridge wrote it. The diff in
+# compare_copies leaves it out, as no skill has it.
+ignore_kept() {
+  marked "$1" || return 1
+  l2=
+  l3=
+  l4=
+  { IFS= read -r line; IFS= read -r l2; IFS= read -r l3; IFS= read -r l4; } < "$dst/$1/.gitignore" 2> /dev/null
+  [ "$l2" = "$ignore_why" ] && [ "$l3" = '*' ] && [ -z "$l4" ]
 }
 
 # Writes that file, last of all that goes into the copy of skill $1. Fails when it cannot.
@@ -749,10 +757,8 @@ acquire_lock() {
   done
   # With the lock goes what a killed sync of the PowerShell twin left in the records: its waiting
   # stamp, and the manifest that was on its way. While this run holds the lock they are nobody's,
-  # so the lock goes last. The file that told the time goes too, and the records of times ahead
-  # of the clock that are of no use any more ($drop: paths made from validated names).
-  # shellcheck disable=SC2086
-  trap 'rm -rf "$stamp.tmp" "$manifest.tmp" "$now" $drop "$lock"' EXIT
+  # so the lock goes last. So do the records of file times that the scripts of before kept.
+  trap 'rm -rf "$stamp.tmp" "$manifest.tmp" "$state/now" "$state"/ahead.* "$lock"' EXIT
   trap 'exit 130' HUP INT TERM
   return 0
 }
@@ -793,6 +799,13 @@ do_sync() {
   if [ "$loud" = 1 ]; then
     [ "$skipped" = 0 ] ||
       note "Skipped a folder in .agents/skills: skill folder names may only use letters, digits, '.', '_' and '-'."
+    [ "$nodiff" = 0 ] ||
+      note "diff was not found, so every hook copies every skill again. Install diff (diffutils)."
+    # A skill that this sync copies is reported by the copy.
+    nowhere=
+    for link in $dead; do has "$stale" "${link%%/*}" || nowhere="$nowhere $link"; done
+    [ -z "$nowhere" ] ||
+      note "Not everything in .agents/skills could be copied. Links to nowhere:$nowhere"
     for n in $conflicts; do
       note ".claude/skills/$n exists and was not made by the bridge, so .agents/skills/$n is not copied. Rename or delete one of them."
     done
@@ -821,10 +834,10 @@ do_sync() {
     note "Another sync was still running, so this one was skipped."
     return 0
   }
-  # The stamp of this sync is written now, before the plan looks at the skills: a file that changes
-  # while the plan runs is then no older than the stamp, and the next sync copies it. The stamp
-  # waits in the lock folder, because the plan still compares with the stamp of the last sync, and
-  # a shell cannot set a file's time later without starting a program.
+  # The empty stamp of a sync that ends goes into the records with the manifest, and must not be
+  # newer than that manifest: see plan. It waits in the lock folder, because the plan still reads
+  # the records of the last sync. A file that changes while this sync runs differs from its copy
+  # at the next plan, which copies it then.
   : > "$lock/stamp"
   plan # again: a sync that held the lock may have done the work
   [ -n "$stale$gone" ] || return 0
@@ -850,13 +863,6 @@ do_sync() {
   }
   [ -z "$stale$gone" ] || changed=1
   broken=0
-  # Before the skills are copied, so that a time which comes later than these is new to the next
-  # plan. Should the copy fail, the skill is out of date for other reasons.
-  # shellcheck disable=SC2086 # validated names
-  note_ahead $stale
-  for n in $gone; do
-    [ ! -e "$state/ahead.$n" ] || drop="$drop $state/ahead.$n"
-  done
   # Only what was a copy or a leftover when the sync looked is deleted. A folder that turns up under
   # the name of a new copy meanwhile is someone's own: copy_skills finds it there and leaves it.
   redo=
@@ -1062,6 +1068,7 @@ do_status() {
     echo "  left alone      $n: no longer the copy that the bridge made ($why). The next sync takes it off the records"
   done
   [ "$busy" = 0 ] || echo "  git             at work in this checkout: a sync waits until it is done"
+  [ "$nodiff" = 0 ] || echo "  diff            not found: every copy counts as out of date"
   if [ -z "$stale$gone" ]; then
     echo "  state           copies are current"
   else

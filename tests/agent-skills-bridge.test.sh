@@ -150,18 +150,22 @@ pristine() { cp "$kit/hooks/agent-skills-bridge.sh" "$kit/hooks/agent-skills-bri
 
 # settled <description> <repo>: after a hook has dealt with something once, the next hook must find
 # nothing left to do. It must give the answer of a hook that has every program at hand, and start
-# none: see 2. Where that cannot be seen (see 2 for why), the two answers of the plain hook must match.
+# none but one diff: see 2. Where that cannot be seen (see 2 for why), the two answers of the plain
+# hook must match.
 quiet_ok=0
 settled() {
   first=$(bridge "$2" session 2>&1)
+  ran=0
   if [ "$quiet_ok" = 1 ]; then
     dir=$2
     command -v cygpath > /dev/null 2>&1 && dir=$(cygpath -w "$2")
+    diffs > /dev/null
     second=$(quiet session)
+    ran=$(diffs)
   else
     second=$(bridge "$2" session 2>&1)
   fi
-  check "$1" sh -c 'case $1 in *reloadSkills* | *"not found"* | *"no longer the copy"*) exit 1 ;; esac; test "$1" = "$2"' x "$second" "$first"
+  check "$1" sh -c 'case $1 in *reloadSkills* | *"not found"* | *"no longer the copy"*) exit 1 ;; esac; test "$1" = "$2" && test "$3" -le 1' x "$second" "$first" "$ran"
 }
 
 if [ "$impl" = ps1 ]; then echo "agent-skills bridge tests (ps1 in $powershell)"; else echo "agent-skills bridge tests (sh, hooks in $hook_shell)"; fi
@@ -239,20 +243,30 @@ if [ "$impl" != sh ]; then
 elif command -v cygpath > /dev/null 2>&1 && [ -z "$("$hs" -c 'echo "${BASH_VERSION:-}"')" ]; then
   echo "  skip the no-program checks (on Windows only bash turns backslashes into slashes by itself)"
 else
-  # With nothing to do a hook must start no program: on Windows each one can cost a second. A PATH
-  # that leads nowhere shows it: the answer is the same, with no "not found" in it.
+  # With nothing to do a hook must start one program, the diff that compares the skills with their
+  # copies, and the guard none: on Windows each one can cost a second. A PATH that holds nothing but
+  # a diff that keeps count shows it: the answer is the same, with no "not found" in it.
   dir=$R
   command -v cygpath > /dev/null 2>&1 && dir=$(cygpath -w "$R")
-  mkdir -p "$base/zempty" # as ZDOTDIR: zsh then reads no startup file of whoever runs the tests
-  quiet() { printf '%s' "${2:-}" | CLAUDE_PROJECT_DIR=$dir PATH=/nonexistent ZDOTDIR=$base/zempty "$hs" -c "$(hook_command "$1")" 2>&1; }
+  mkdir -p "$base/zempty" "$base/only-diff" # zempty as ZDOTDIR: zsh then reads no startup file of whoever runs the tests
+  printf '#!/bin/sh\necho diff >> "%s"\nexec "%s" "$@"\n' "$base/only-diff/ran" "$(command -v diff)" > "$base/only-diff/diff"
+  chmod +x "$base/only-diff/diff"
+  quiet() { printf '%s' "${2:-}" | CLAUDE_PROJECT_DIR=$dir PATH=$base/only-diff ZDOTDIR=$base/zempty "$hs" -c "$(hook_command "$1")" 2>&1; }
+  # How often diff ran since the last time this was asked.
+  diffs() {
+    if [ -f "$base/only-diff/ran" ]; then wc -l < "$base/only-diff/ran" | tr -d ' '; else echo 0; fi
+    rm -f "$base/only-diff/ran"
+  }
   quiet_ok=1 # later sections ask the same of other states: see settled
   normal=$(bridge "$R" session)
-  check "a session with nothing to do starts no program" test "$(quiet session)" = "$normal"
-  check "nor does a sync" test -z "$(quiet sync '{"hook_event_name":"FileChanged","file_path":"x/.agents/skills/alpha/SKILL.md"}')"
+  out=$(quiet session)
+  check "a session with nothing to do starts no program but one diff" sh -c 'test "$1" = "$2" && test "$3" = 1' x "$out" "$normal" "$(diffs)"
+  out=$(quiet sync '{"hook_event_name":"FileChanged","file_path":"x/.agents/skills/alpha/SKILL.md"}')
+  check "nor does a sync" sh -c 'test -z "$1" && test "$2" = 1' x "$out" "$(diffs)"
   out=$(quiet guard '{"cwd":"'"$(tool_path "$R")"'","tool_name":"Write","tool_input":{"file_path":"'"$(tool_path "$R/README.md")"'","content":"about skills"}}')
-  check "nor the guard for a file outside .claude/skills" test -z "$out"
+  check "the guard for a file outside .claude/skills starts none at all" sh -c 'test -z "$1" && test "$2" = 0' x "$out" "$(diffs)"
   out=$(quiet guard '{"tool_name":"Edit","tool_input":{"file_path":"'"$(tool_path "$R/.claude/skills/alpha/SKILL.md")"'"}}')
-  check "nor the guard that refuses" sh -c 'case $1 in *"not found"*) exit 1 ;; "Blocked by the agent-skills bridge"*) exit 0 ;; esac; exit 1' x "$out"
+  check "nor the guard that refuses" sh -c 'case $1 in *"not found"*) exit 1 ;; "Blocked by the agent-skills bridge"*) test "$2" = 0 ;; *) exit 1 ;; esac' x "$out" "$(diffs)"
 fi
 
 echo "3. source edits"
@@ -1210,7 +1224,7 @@ if command -v git > /dev/null 2>&1; then
   check "it also says that the copy's .gitignore still hides new files there from git" contains "$out" 'Its .gitignore still hides new files there from git'
   check "git finds the skill as that branch has it, with the edit" test "$(go status --porcelain)" = ' M .claude/skills/foo/SKILL.md'
   check "the folder is off the bridge's records" sh -c '! grep -qx foo "$1/manifest" 2> /dev/null' x "$OS"
-  settled "the next hook has nothing to do, and starts no program" "$O"
+  settled "the next hook has nothing to do, and starts no program but diff" "$O"
   # Back to the branch of today. Git takes its file out again. What is left in the folder is what
   # the bridge had copied, and no record names it.
   go checkout -q -- .
@@ -1237,7 +1251,7 @@ if command -v git > /dev/null 2>&1; then
   check "and that the skill of that name is not copied" contains "$out" '.agents/skills/foo is not copied. Rename or delete one of them.'
   out=$(bridge "$O" session 2>&1)
   check "from then on it is a conflict like any other" contains "$out" '.claude/skills/foo exists and was not made by the bridge'
-  settled "and a hook that finds it once more starts no program" "$O"
+  settled "and a hook that finds it once more starts no program but diff" "$O"
   # Clean, in the state of the first case: the records name a folder that holds the tracked skill.
   go checkout -q -- .
   go checkout -q new
@@ -1308,7 +1322,7 @@ check "the folder is off the bridge's records" sh -c '! grep -qx alpha "$1/manif
 check "the copies that still are copies stay on record" grep -qx beta "$PR/manifest"
 bridge "$P" guard '{"tool_name":"Edit","tool_input":{"file_path":"'"$(tool_path "$P/.claude/skills/alpha/SKILL.md")"'"}}' > /dev/null 2>&1
 check "an edit of that skill is allowed now" test $? = 0
-settled "the next hook has nothing to say about it, and starts no program" "$P"
+settled "the next hook has nothing to say about it, and starts no program but diff" "$P"
 # A folder of someone's own in the place of a copy whose skill is still in .agents/skills.
 sleep 1 # see 6
 chmod -R u+w "$P/.claude/skills/beta"
@@ -1485,7 +1499,7 @@ out=$(bridge "$D" session)
 check "the next hook does not copy it again because of that time" lacks "$out" 'reloadSkills'
 st=$(bridge "$D" status 2>&1)
 check "and status calls the copies current" contains "$st" 'copies are current'
-settled "a hook with nothing else to do starts no program for it" "$D"
+settled "a hook with nothing else to do starts no program for it but diff" "$D"
 # What is new is still copied. First a file next to that one, with the time it is.
 sleep 1 # see 1
 skill "$D" alpha "Second body."
@@ -1506,6 +1520,72 @@ rm -rf "$D/.agents/skills/alpha"
 bridge "$D" sync > /dev/null
 check "the copy goes with its skill" test ! -e "$D/.claude/skills/alpha"
 check "and the records hold nothing of it any more" test "$(cd "$DS" && echo .[!.]* *)" = '.gitignore manifest stamp'
+
+echo "41. a change to a supporting file alone"
+# SKILL.md stays as it is, and the copy must follow all the same, or Claude Code goes on with an old
+# checklist. The first hook after each change copies it. NTFS lists a subfolder with the time it had
+# before a file in it was created or deleted: a sync must not go by that listing. Each change has a
+# skill of its own, so that a change that is copied late cannot pass for the next one.
+Y=$(new_repo support)
+YS=$Y/.agents/skills
+YC=$Y/.claude/skills
+for n in edit drop drop-deep late older newdir empty repair marker; do
+  skill "$Y" "$n" 'Follow references/checklist.md.'
+  mkdir -p "$YS/$n/references/deep"
+  echo 'checklist 1' > "$YS/$n/references/checklist.md"
+  echo 'notes 1' > "$YS/$n/references/deep/notes.md"
+done
+echo 'extra' > "$base/extra.md"
+echo 'checklist 0' > "$base/checklist.md" # as long as the checklist it replaces
+touch -t 202601010000 "$base/extra.md" "$base/checklist.md" # older than every stamp of a sync below
+sleep 1 # see 1
+bridge "$Y" session > /dev/null
+sleep 1 # see 1
+echo 'checklist 2' > "$YS/edit/references/checklist.md"
+out=$(bridge "$Y" session)
+check "a checklist edited in its place is copied" grep -qx 'checklist 2' "$YC/edit/references/checklist.md"
+check "and Claude Code reloads the skills" contains "$out" '"reloadSkills":true'
+sleep 1 # see 1
+echo 'notes 2' > "$YS/edit/references/deep/notes.md"
+bridge "$Y" sync > /dev/null
+check "so is a file two folders down" grep -qx 'notes 2' "$YC/edit/references/deep/notes.md"
+sleep 1 # see 1
+rm "$YS/drop/references/checklist.md"
+bridge "$Y" sync > /dev/null
+check "a supporting file that is deleted goes from the copy" test ! -e "$YC/drop/references/checklist.md"
+sleep 1 # see 1
+rm "$YS/drop-deep/references/deep/notes.md"
+bridge "$Y" sync > /dev/null
+check "so does one two folders down" test ! -e "$YC/drop-deep/references/deep/notes.md"
+sleep 1 # see 1
+cp -p "$base/extra.md" "$YS/late/references/extra.md"
+bridge "$Y" sync > /dev/null
+check "a supporting file that arrives with an older time is copied" test -f "$YC/late/references/extra.md"
+# A file put in the place of another keeps its time with cp -p, cp -a, unzip, robocopy, Copy-Item
+# or a copy in Explorer. No folder changes, and no time is newer than the copy.
+cp -p "$base/checklist.md" "$YS/older/references/checklist.md"
+bridge "$Y" sync > /dev/null
+check "a supporting file replaced in its place by an older one is copied" grep -qx 'checklist 0' "$YC/older/references/checklist.md"
+# BusyBox diff says nothing of a folder that only one side has, and an empty file is no different
+# from a missing one for diff -N.
+mkdir "$YS/newdir/references/new"
+echo 'new 1' > "$YS/newdir/references/new/file.md"
+bridge "$Y" sync > /dev/null
+check "a new folder with a file in it is copied" grep -qx 'new 1' "$YC/newdir/references/new/file.md"
+: > "$YS/empty/references/empty.md"
+bridge "$Y" sync > /dev/null
+check "so is a new empty file" test -f "$YC/empty/references/empty.md"
+sleep 1 # see 1
+chmod u+w "$YC/repair/references/deep/notes.md"
+rm "$YC/repair/references/deep/notes.md"
+bridge "$Y" sync > /dev/null
+check "a file deleted from a subfolder of the copy is restored" grep -qx 'notes 1' "$YC/repair/references/deep/notes.md"
+chmod u+w "$YC/marker/.gitignore"
+sed '$d' "$YC/marker/.gitignore" > "$base/cut" && cat "$base/cut" > "$YC/marker/.gitignore"
+bridge "$Y" sync > /dev/null
+check "a copy's .gitignore that lost its last line is made whole" grep -qx '\*' "$YC/marker/.gitignore"
+check "each SKILL.md stayed as it was, and so did its copy" sh -c 'for n in edit drop drop-deep late older newdir empty repair marker; do cmp -s "$1/$n/SKILL.md" "$2/$n/SKILL.md" || exit 1; done' x "$YS" "$YC"
+settled "then a hook finds nothing to do" "$Y"
 
 echo
 echo "$pass passed, $fail failed"

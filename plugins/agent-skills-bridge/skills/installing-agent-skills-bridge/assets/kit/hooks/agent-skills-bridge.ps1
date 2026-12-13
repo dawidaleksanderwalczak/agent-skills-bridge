@@ -42,13 +42,12 @@ $state = Join-Path $dst '.agent-skills-bridge' # the bridge's records; like each
 $manifest = Join-Path $state 'manifest'
 $stamp = Join-Path $state 'stamp'
 $lock = Join-Path $state 'lock'
-$nowFile = Join-Path $state 'now' # written to learn what time it is: see Get-ProbeTime
+$ignoreWhy = '# Git ignores the whole copy. Edit the original in .agents/skills.' # second line of a copy's .gitignore
 $notes = New-Object System.Collections.Generic.List[string]
 $script:changed = $false
 $script:skipped = $false
+$script:deadLinks = @() # the links to nowhere that Get-Plan met, as paths in .agents/skills
 $script:lockStream = $null
-$script:probed = $false
-$script:probeTime = $null
 $reparse = [IO.FileAttributes]::ReparsePoint
 $readOnly = [IO.FileAttributes]::ReadOnly
 $maxDepth = 16 # folders nested deeper than this are taken for a link loop, as in the shell script
@@ -221,125 +220,58 @@ function Get-Entries([string]$Folder) {
   catch { return , @() }
 }
 
-# The time it is, by the clock of the file system: the time of a file that is written to learn it,
-# as for the stamp. Nothing when no such file can be written. Asked once for each plan.
-function Get-ProbeTime {
-  if (-not $script:probed) {
-    $script:probed = $true
-    $script:probeTime = $null
-    try {
-      [IO.File]::WriteAllText($nowFile, '', $utf8)
-      $script:probeTime = Get-WriteTime $nowFile
+# A digest of the file $Path, to compare it with another file. Others may go on using the file.
+function Get-Digest([string]$Path, $Sha) {
+  $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+  $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+  try { return [Convert]::ToBase64String($Sha.ComputeHash($stream)) }
+  finally { $stream.Dispose() }
+}
+
+# True when the folder $To of a copy is not the same as the folder $From of its skill, file for
+# file and byte for byte: an entry that one has and the other lacks, also in another letter case, a
+# file where the other has a folder, or a file whose bytes differ (SHA-256). The skill is read as
+# Copy-Folder copies it: links followed, a link to nowhere, a link loop and the bridge's own folder
+# left out. A link in the copy is a difference: no copy holds one. So is a file that cannot be read:
+# it did not reach the copy. At the top ($Top) the .gitignore is the bridge's and counts for nothing.
+# Past $maxDepth levels everything differs: Copy-Folder gives up there. $Inside is the folder's
+# path in .agents/skills, for $script:deadLinks.
+function Test-FolderDiffers([string]$From, [string]$To, [bool]$Top, [string[]]$Above, $Sha, [string]$Inside) {
+  if ($Above.Count -ge $maxDepth) { return $true }
+  $here = $Above + $From
+  $copy = New-Object System.Collections.Hashtable ([StringComparer]::Ordinal)
+  foreach ($c in (Get-Entries $To)) { $copy[$c.Name] = $c }
+  if ($Top) { $copy.Remove('.gitignore') }
+  $matched = 0
+  foreach ($e in (Get-Entries $From)) {
+    if ($Top -and $e.Name -ceq '.gitignore') { continue }
+    $item = Resolve-Item $e
+    if (-not $item) { $script:deadLinks += $Inside + $e.Name; continue } # a link to nowhere: nothing to copy
+    if (($item -is [IO.DirectoryInfo]) -and (($here -contains $item.FullName) -or (Test-OwnFolder $item.FullName))) { continue } # a link loop
+    $twin = $copy[$e.Name]
+    if (-not $twin -or (Test-LinkItem $twin)) { return $true }
+    $matched++
+    if ($item -is [IO.DirectoryInfo]) {
+      if (($twin -isnot [IO.DirectoryInfo]) -or (Test-FolderDiffers $item.FullName $twin.FullName $false $here $Sha ($Inside + $e.Name + '/'))) { return $true }
     }
-    catch { }
-  }
-  return $script:probeTime
-}
-
-# True when an entry of a skill, written at $Written and not older than the stamp, has nothing new
-# to say all the same: its time lies ahead of the clock, and the last copy of its skill saw a time
-# as late as this one. An archive or another machine's clock leaves such times, and no stamp is ever
-# newer than they are, so they would make every hook copy the skill again. $Seen is the time on
-# record for the skill (see Set-AheadRecord), or nothing: then the clock is not even asked. An
-# entry that comes with a time later than the record is new. One that comes with an earlier time
-# ahead of the clock is copied once the clock has reached it.
-function Test-OldNews([DateTime]$Written, $Seen) {
-  if ($null -eq $Seen) { return $false }
-  $now = Get-ProbeTime
-  return ($null -ne $now) -and ($Written -gt $now) -and ($Written -le $Seen)
-}
-
-# True when something in the folder $Folder changed since the last sync. In a skill ($Follow): written
-# at or after $Time, when that sync began, with links followed as the copy follows them. In a copy:
-# written after $Time, when that sync ended, with no link followed. $Above lists the folders around
-# $Folder: a link back to one of them is a loop, which the copy leaves out. Past $maxDepth levels
-# the answer for a skill is "changed", as in the shell script. $Seen: see Test-OldNews.
-function Test-FolderChanged([string]$Folder, [DateTime]$Time, [bool]$Follow, [string[]]$Above = @(), $Seen = $null) {
-  if ($Follow -and $Above.Count -ge $maxDepth) { return $true }
-  $here = $Above + $Folder
-  foreach ($e in (Get-Entries $Folder)) {
-    $item = $e
-    if ($e.Attributes -band $reparse) {
-      if ($Follow) {
-        $item = Resolve-Item $e
-        if (-not $item) { continue } # a link to nowhere: nothing to copy
-      }
-      elseif (Test-LinkItem $e) {
-        if ($e.LastWriteTimeUtc -gt $Time) { return $true }
-        continue
-      }
-    }
-    if ($Follow -and (Test-OwnFolder $item.FullName)) { continue } # reached through a link: not part of the skill
-    $written = $item.LastWriteTimeUtc
-    if (($written -gt $Time -or ($Follow -and $written -eq $Time)) -and
-      -not ($Follow -and (Test-OldNews $written $Seen))) { return $true }
-    if (($item -is [IO.DirectoryInfo]) -and ($here -notcontains $item.FullName) -and
-      (Test-FolderChanged $item.FullName $Time $Follow $here $Seen)) { return $true }
-  }
-  return $false
-}
-
-# True when the skill $Name, or anything in it, changed at or after $Since (the start of the last sync).
-function Test-SourceChanged([string]$Name, [DateTime]$Since) {
-  $item = Resolve-Item (Get-Item -LiteralPath (Join-Path $src $Name) -Force)
-  if (-not $item) { return $false }
-  $seen = $null
-  $record = Get-Item -LiteralPath (Join-Path $state "ahead.$Name") -Force -ErrorAction SilentlyContinue
-  if ($record) { $seen = $record.LastWriteTimeUtc }
-  if (($item.LastWriteTimeUtc -ge $Since) -and -not (Test-OldNews $item.LastWriteTimeUtc $seen)) { return $true }
-  return (Test-FolderChanged $item.FullName $Since $true @() $seen)
-}
-
-# The latest time among the entries of the folder $Folder, with links followed as far as
-# Test-FolderChanged follows them.
-function Get-NewestTime([string]$Folder, [string[]]$Above = @()) {
-  $latest = [DateTime]::MinValue
-  if ($Above.Count -ge $maxDepth) { return $latest }
-  $here = $Above + $Folder
-  foreach ($e in (Get-Entries $Folder)) {
-    $item = $e
-    if ($e.Attributes -band $reparse) {
-      $item = Resolve-Item $e
-      if (-not $item) { continue }
-    }
-    if (Test-OwnFolder $item.FullName) { continue }
-    if ($item.LastWriteTimeUtc -gt $latest) { $latest = $item.LastWriteTimeUtc }
-    if (($item -is [IO.DirectoryInfo]) -and ($here -notcontains $item.FullName)) {
-      $below = Get-NewestTime $item.FullName $here
-      if ($below -gt $latest) { $latest = $below }
+    elseif (($twin -isnot [IO.FileInfo]) -or ($twin.Length -ne $item.Length)) { return $true }
+    else {
+      try { if ((Get-Digest $item.FullName $Sha) -cne (Get-Digest $twin.FullName $Sha)) { return $true } }
+      catch { return $true }
     }
   }
-  return $latest
+  return ($matched -ne $copy.Count)
 }
 
-# For the skill $Name, which this sync is about to copy: puts on record how late the times in it
-# are, where one lies ahead of the clock (see Test-OldNews). $Clock is the time of the stamp of
-# this sync, which was written when the sync began. The record is a file that gets the time of the
-# latest entry. A record that is of no use any more is deleted.
-function Set-AheadRecord([string]$Name, [DateTime]$Clock) {
-  $record = Join-Path $state "ahead.$Name"
-  $latest = [DateTime]::MinValue
-  $item = Get-Item -LiteralPath (Join-Path $src $Name) -Force -ErrorAction SilentlyContinue
-  if ($item) { $item = Resolve-Item $item }
-  if ($item) {
-    $latest = $item.LastWriteTimeUtc
-    $below = Get-NewestTime $item.FullName
-    if ($below -gt $latest) { $latest = $below }
-  }
-  try {
-    if ($latest -gt $Clock) {
-      [IO.File]::WriteAllText($record, '', $utf8)
-      (Get-Item -LiteralPath $record -Force).LastWriteTimeUtc = $latest
-    }
-    else { Remove-Item -LiteralPath $record -Force -ErrorAction SilentlyContinue }
-  }
-  catch { Remove-Item -LiteralPath $record -Force -ErrorAction SilentlyContinue }
-}
-
-# True when the copy of the skill $Name, or anything in it, changed after $After (the end of the last sync).
-function Test-CopyChanged([string]$Name, [DateTime]$After) {
-  $copy = Join-Path $dst $Name
-  return ((Get-WriteTime $copy) -gt $After) -or (Test-FolderChanged $copy $After $false)
+# True when the copy of the skill $Name is not the same as the skill: see Test-FolderDiffers. The
+# bytes decide, not file times: a file that is put in place with an older time has no time that
+# says it is new, and a clock, an archive or a folder listing can give a time that misleads.
+function Test-CopyDiffers([string]$Name) {
+  $from = Resolve-Item (Get-Item -LiteralPath (Join-Path $src $Name) -Force)
+  if (-not $from) { return $true }
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try { return (Test-FolderDiffers $from.FullName (Join-Path $dst $Name) $true @() $sha "$Name/") }
+  finally { $sha.Dispose() }
 }
 
 # Copies the folder $From to the new folder $To. Links are followed, so the copy holds plain files and
@@ -471,22 +403,18 @@ function Test-Leftover([string]$Name) {
 # which of the skills in Stale have a folder that is a leftover in no record (Adopted). Select-Own
 # fills Taken and Why.
 function Get-Plan {
-  $script:probed = $false
+  $script:deadLinks = @()
   $records = Read-Records
   $plan = @{
     Source = (Get-SourceNames); Managed = $records.Managed; Doubt = $records.Doubt
     Wanted = @(); Stale = @(); Gone = @(); Conflicts = @(); Adopted = @(); Taken = @(); Why = @{}; Busy = $false
   }
-  $stampTime = [DateTime]::MinValue
-  $manifestTime = [DateTime]::MaxValue
   $stampThere = Test-Path -LiteralPath $stamp -PathType Leaf
   $fresh = $stampThere -and (Test-Path -LiteralPath $manifest -PathType Leaf)
   if ($fresh) {
     $stampItem = Get-Item -LiteralPath $stamp -Force
-    $stampTime = $stampItem.LastWriteTimeUtc
-    $manifestTime = Get-WriteTime $manifest
     # The stamp of a sync that has not ended holds text, and it is newer than the manifest.
-    if ($stampItem.Length -gt 0 -or $stampTime -gt $manifestTime) { $fresh = $false }
+    if ($stampItem.Length -gt 0 -or $stampItem.LastWriteTimeUtc -gt (Get-WriteTime $manifest)) { $fresh = $false }
   }
   # Records of an unfinished sync that the scripts of before wrote do not name the folders it may
   # have left half-done: any of them may be.
@@ -497,8 +425,9 @@ function Get-Plan {
     $copy = Join-Path $dst $n
     if ($plan.Managed -contains $n) {
       $plan.Wanted += $n
+      # After an unfinished sync every copy is made again, so there is nothing to compare.
       if (-not $fresh -or -not (Test-Path -LiteralPath $copy -PathType Container) -or (Test-Link $copy) -or
-        (Test-SourceChanged $n $stampTime) -or (Test-CopyChanged $n $manifestTime)) { $plan.Stale += $n }
+        (Test-CopyDiffers $n) -or -not (Test-IgnoreKept $n)) { $plan.Stale += $n }
     }
     elseif (-not (Test-Exists $copy)) { $plan.Wanted += $n; $plan.Stale += $n }
     elseif (Test-Leftover $n) { $plan.Wanted += $n; $plan.Stale += $n; $plan.Adopted += $n }
@@ -678,8 +607,18 @@ function Set-CopyIgnore([string]$Name) {
   $file = Join-Path (Join-Path $dst $Name) '.gitignore'
   $old = Get-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
   if ($old) { $old.Attributes = [IO.FileAttributes]::Normal } # a read-only or hidden .gitignore that came with the source
-  $text = (Get-MarkLine $Name) + "`n# Git ignores the whole copy. Edit the original in .agents/skills.`n*`n"
+  $text = (Get-MarkLine $Name) + "`n$ignoreWhy`n*`n"
   [IO.File]::WriteAllText($file, $text, $utf8)
+}
+
+# True when the copy of the skill $Name still holds that file as the bridge wrote it, line for line
+# as the shell script reads it. Test-FolderDiffers leaves it out, as no skill has it.
+function Test-IgnoreKept([string]$Name) {
+  if (-not (Test-Marked $Name)) { return $false }
+  try { $lines = [IO.File]::ReadAllText((Join-Path (Join-Path $dst $Name) '.gitignore'), $utf8) -split "`n" }
+  catch { return $false }
+  return ($lines.Count -ge 3) -and ($lines[1] -ceq $ignoreWhy) -and ($lines[2] -ceq '*') -and
+  (($lines.Count -lt 4) -or ($lines[3] -eq ''))
 }
 
 # Copies .agents/skills/$Name to .claude/skills/$Name, gives the copy its .gitignore and makes it
@@ -763,6 +702,9 @@ function Invoke-Sync {
   $plan = Get-Plan
   if ($loud) {
     if ($script:skipped) { Add-Note "Skipped a folder in .agents/skills: skill folder names may only use letters, digits, '.', '_' and '-'." }
+    # A skill that this sync copies is reported by the copy.
+    $nowhere = @($script:deadLinks | Where-Object { $plan.Stale -notcontains $_.Split('/')[0] })
+    if ($nowhere.Count) { Add-Note "Not everything in .agents/skills could be copied. Links to nowhere: $($nowhere -join ' ')" }
     foreach ($n in $plan.Conflicts) {
       Add-Note ".claude/skills/$n exists and was not made by the bridge, so .agents/skills/$n is not copied. Rename or delete one of them."
     }
@@ -788,12 +730,10 @@ function Invoke-Sync {
   $newStamp = "$stamp.tmp"
   $newManifest = "$manifest.tmp"
   try {
-    # The stamp of this sync is written now, before the plan looks at the skills: a file that
-    # changes while the plan runs is then no older than the stamp, and the next sync copies it. The
-    # stamp waits under another name, because the plan still compares with the stamp of the last
-    # sync. It is a file, as in the shell script, so its time comes from the clock that also stamps
-    # the skills' files. [DateTime]::UtcNow is another clock: in PowerShell 7 it runs up to a clock
-    # tick ahead of the file times, and on a network share the server stamps the files.
+    # The empty stamp of a sync that ends goes into the records with the manifest, and must not be
+    # newer than that manifest: see Get-Plan. It waits under another name, because the plan still
+    # reads the records of the last sync. A file that changes while this sync runs differs from its
+    # copy at the next plan, which copies it then.
     [IO.File]::WriteAllText($newStamp, '', $utf8)
     $plan = Get-Plan # again: a sync that held the lock may have done the work
     if (($plan.Stale.Count + $plan.Gone.Count) -eq 0) { return }
@@ -828,13 +768,6 @@ function Invoke-Sync {
     if ($work.Count) { $script:changed = $true }
     $broken = $false
     $kept = @()
-    # Before the skills are copied, so that a time which comes later than these is new to the next
-    # plan. Should the copy fail, the skill is out of date for other reasons.
-    $clock = Get-WriteTime $newStamp
-    foreach ($n in $plan.Stale) { Set-AheadRecord $n $clock }
-    foreach ($n in $plan.Gone) {
-      Remove-Item -LiteralPath (Join-Path $state "ahead.$n") -Force -ErrorAction SilentlyContinue
-    }
     foreach ($n in $plan.Gone) {
       if (-not (Remove-Copy $n)) {
         Add-Note "Could not delete the old copy .claude/skills/$n; is a file in it open?"
@@ -883,8 +816,10 @@ function Invoke-Sync {
   }
   finally {
     # The waiting stamp and the manifest that was on its way, where the sync did not use them, and
-    # the file that told the time.
-    Remove-Item -LiteralPath $newStamp, $newManifest, $nowFile -Force -ErrorAction SilentlyContinue
+    # the records of file times that the scripts of before kept.
+    Remove-Item -LiteralPath $newStamp, $newManifest, (Join-Path $state 'now') -Force -ErrorAction SilentlyContinue
+    Get-ChildItem -LiteralPath $state -Filter 'ahead.*' -Force -ErrorAction SilentlyContinue |
+      Remove-Item -Force -ErrorAction SilentlyContinue
     Exit-Lock
   }
 }

@@ -64,8 +64,9 @@ The bridge never writes through a link and never touches a skill in `.claude/ski
 create. It reports such a name as a conflict. Before it deletes or replaces a folder, it makes sure
 that the folder is still the copy it made, and no skill of your own that has taken the copy's place:
 see [Copies and skills of your own](#copies-and-skills-of-your-own). When nothing changed, a hook
-run starts no process beyond the shell Claude Code opens for it. That matters on Windows, where
-security software can make each process cost most of a second.
+run starts one process beyond the shell Claude Code opens for it, the `diff` that compares the
+skills with their copies, and the guard starts none. That matters on Windows, where security
+software can make each process cost most of a second.
 
 Links inside a skill (symlinks, and junctions on Windows) are followed, so a copy holds plain files
 and folders. What cannot be copied is left out and reported: a link to nowhere, a link loop, a file
@@ -79,13 +80,15 @@ A sync that cannot finish is reported, and the next hook tries again. That is so
 holds a file of a copy open, so that the copy cannot be replaced or deleted, and when a file of a
 skill is there but cannot be read. Until then the copies do not pass for current.
 
-The bridge decides by file times what to copy. Each sync writes a time stamp before it looks at the
-skills, and the next sync copies every skill that holds a file changed at or after that stamp. So a
-change that arrives while a sync is running, for example while `git pull` is still writing files, is
-not lost: the next hook copies it. A file whose time lies ahead of the clock, as an archive or
-another machine's clock can leave it, would be newer than every stamp. The bridge puts such a time
-on record when it copies the skill, and copies the skill again only when a later time turns up or
-something else in it changes.
+The bridge decides by content what to copy. Each hook compares every skill with its copy, file for
+file and byte for byte: the shell script with one `diff -rq` over `.agents/skills` and
+`.claude/skills`, the PowerShell twin with SHA-256 digests. BusyBox `diff` overlooks a folder that
+only one side has, so where BusyBox is installed, the shell script also compares the names. A skill
+whose copy differs in anything is copied again, whole. File times count for nothing here, so a file
+that is put in place with an older time (`cp -p`, unzip, a copy in Explorer) arrives too, and a
+time ahead of the clock does no harm. A change that arrives while a sync is running, for example
+while `git pull` is still writing files, is not lost: the copy differs from it at the next hook,
+which copies it. Without `diff`, the shell script copies every skill at every hook, and says so.
 
 The bridge keeps a record of its copies, and a sync puts a copy on record before it makes it. So the
 bridge never takes one of its copies for a skill of your own: not in a session that starts while
@@ -690,8 +693,9 @@ Cursor staff on its forum. The record folder has no `SKILL.md`, so no tool loads
 | "`.claude/skills/<name>` is no longer the copy that the bridge made" | A skill of your own has taken the place of a copy, and the bridge leaves it alone: see [Copies and skills of your own](#copies-and-skills-of-your-own). The message gives the reason. "git tracks it" or "svn tracks it": the folder belongs to the branch you are on. "Its `SKILL.md` is not the one that the bridge copied, and `.agents/skills/<name>` is gone": someone changed or replaced the file, or a checkout wrote it, and that text exists nowhere else, so it stays. "The `.gitignore` that the bridge wrote is not in it": someone replaced the folder, or deleted that file. "It is not a folder": a file has the copy's name. Where the copy's `.gitignore` is still in the folder, the message adds that it hides new files there from git: delete that file if you keep the folder. If you want the copy back, delete the folder: the next hook copies the skill. If you want the folder, there is nothing else to do, unless `.agents/skills` has a skill of that name: then rename or delete one of them. |
 | "git is at work in this checkout, so this sync waits for the next hook" | A sync had to ask git about a folder while git held the lock on its index (`index.lock`), as it does all through a checkout. Git's answer would have been the one of the branch before, so nothing was changed. The next hook does the work, and so does `sync`. `clean` says "try again when it is done". If the message stays, a git that crashed left its lock behind: `git status` says how to remove it. |
 | "Could not replace `.claude/skills/<name>`; is a file in it open?", or "Could not delete the old copy" | A program holds a file of the copy open; on Windows that blocks deleting it. Close the file. The next hook tries again, and so does `sync`. Until then `status` reports the copies as out of date. |
-| "Not everything in `.agents/skills` could be copied" | A skill holds a link to nowhere, a link loop or a file that you may not read. The rest of the skill is copied. Repair or remove that entry. For a file that could not be read, every hook tries again until it can be; a link to nowhere and a link loop are left out for good. |
+| "Not everything in `.agents/skills` could be copied" | A skill holds a link to nowhere, a link loop or a file that you may not read. The rest of the skill is copied. Repair or remove that entry. For a file that could not be read, every hook tries again until it can be; a link to nowhere and a link loop are left out for good. Each session start names the links to nowhere ("Links to nowhere: `<skill>/<path>`") until they are gone. |
 | "Skipped a folder in `.agents/skills`" | A skill folder has a name with a space or another character outside letters, digits, `.`, `_` and `-`. Rename it. The bridge says so once per session. |
+| "diff was not found, so every hook copies every skill again" | The shell script compares the skills with their copies with `diff`, and the hook's shell finds none: a minimal image may lack it. Install `diff` (the diffutils package). Until then the copies stay current, at the cost of a full copy at every hook. The bridge says so once per session. |
 | "Could not copy `.agents/skills/<name>`" | Its `SKILL.md` could not be read. The PowerShell twin also says so when the skill's folders are nested more than 16 deep, which it takes for a link loop. No copy is left behind, and every hook tries again. |
 | "Could not write `.claude/skills/<name>/.gitignore`, so `.agents/skills/<name>` is not copied" | The bridge knows its copies by that file, so it makes no copy without it. A program holds the file open, or the disk is full. No copy is left behind, and every hook tries again. The PowerShell twin reports this as "Could not copy", with the reason. |
 | "Could not write `.claude/skills/.agent-skills-bridge/stamp`, so nothing was copied" | The bridge puts a copy on record before it makes it, and it could not write that record. The file is read-only, or a program holds it open. Free the file. The next hook tries again, and so does `sync`. |
