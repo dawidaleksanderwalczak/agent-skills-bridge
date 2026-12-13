@@ -139,14 +139,11 @@ set \' ; test -r "$CLAUDE_PROJECT_DIR/.claude/hooks/agent-skills-bridge.sh" || e
 - **A killed sync leaves no copy without an owner.** Its copies are on record before they exist. The
   next sync makes them again, or deletes them where the skill is gone by then. None is taken for
   someone's own skill.
-- **An edit during a sync is not lost.** Each sync writes its time stamp before it looks at the
-  skills, and the next sync copies every skill that holds a file changed at or after that stamp. A
-  file that changes while a sync is running, for example during a `git pull`, is copied by the next
-  hook.
-- **A time ahead of the clock is copied once.** An archive or another machine's clock can leave a
-  file with a time that no stamp will ever be newer than. The bridge puts on record how late the
-  times in such a skill are, and copies the skill again only when a later one turns up or
-  something else in it changes.
+- **Copies follow content, not file times.** Each hook compares every skill with its copy, file for
+  file and byte for byte, and copies a skill that differs in anything again, whole. A file put in
+  place with an older time, a time ahead of the clock and a folder listing that lags behind change
+  nothing in that. A file that changes while a sync is running, for example during a `git pull`,
+  differs from its copy at the next hook, which copies it.
 - **Edits are redirected.** The guard refuses Claude's edits to a copy and names the source file. It
   knows the usual spellings of a path: relative, with `.` and `..`, in another letter case, and the
   Git Bash and network forms.
@@ -166,9 +163,11 @@ set \' ; test -r "$CLAUDE_PROJECT_DIR/.claude/hooks/agent-skills-bridge.sh" || e
 
 ### 4.5 Performance
 
-- **Nothing changed** (the common case). Beyond the shell Claude Code opens for the hook, no process
-  starts at all. That costs about 0.5 s on a Windows machine where security software makes each
-  process start take 0.3 to 1 s, and milliseconds on Linux and macOS.
+- **Nothing changed** (the common case). Beyond the shell Claude Code opens for the hook, one
+  process starts: the `diff` that compares every skill with its copy. With 20 skills of 25 files a
+  hook costs about 0.8 s in Git Bash on a Windows machine where security software makes each
+  process start take 0.3 to 1 s, and milliseconds on Linux and macOS. The PowerShell twin compares
+  in its own process: 2.7 s there, against 2.2 s when it compared file times.
 - **Something changed.** About seven processes, whatever the number of skills, because the copy runs
   as one batch. The first sync of a new checkout took 6.8 s on that slow Windows machine.
 - **The guard.** For Edit, Claude Code's `if` filter skips it for every file outside `.claude/skills`.
@@ -354,7 +353,9 @@ The tests run the exact hook commands from the kit's `settings.json`, the way Cl
 They cover:
 
 - the first sync, edits, removals (including a sync that only deletes) and conflicts;
-- a sync with nothing to do, which must start no program;
+- a change to a supporting file alone, also two folders down, while `SKILL.md` stays as it is, and
+  a file put in the place of another with an older time;
+- a sync with nothing to do, which must start no program but one `diff`, and a guard that starts none;
 - read-only copies, and repair after tampering or deletion;
 - the guard, for Edit, Write, NotebookEdit and MultiEdit: one copy and two, relative paths, `.` and
   `..`, other letter cases, the Git Bash and network spellings, and events with blanks in their JSON;
@@ -396,13 +397,13 @@ They cover:
 
 | Platform | Result |
 |---|---|
-| Windows 11, Git Bash | 313 / 313 passed (Windows has no symlinks for the link cases) |
-| Windows 11, Windows PowerShell 5.1 | 310 / 310 passed |
-| Ubuntu 24.04 (WSL2), dash | 296 / 296 passed |
-| Ubuntu 24.04 (WSL2), bash 5.2 as `sh` | 296 / 296 passed |
-| Ubuntu 24.04 (WSL2), zsh 5.9 as `sh` | 296 / 296 passed |
-| Ubuntu 24.04 (WSL2), zsh 5.9 as the hook shell | 298 / 298 passed |
-| Alpine 3.24 container, BusyBox 1.37 | 242 / 242 passed (no git, svn or node in the image) |
+| Windows 11, Git Bash | 326 / 326 passed (Windows has no symlinks for the link cases) |
+| Windows 11, Windows PowerShell 5.1 | 323 / 323 passed |
+| Ubuntu 24.04 (WSL2), dash | 309 / 309 passed |
+| Ubuntu 24.04 (WSL2), bash 5.2 as `sh` | 309 / 309 passed |
+| Ubuntu 24.04 (WSL2), zsh 5.9 as `sh` | 309 / 309 passed |
+| Ubuntu 24.04 (WSL2), zsh 5.9 as the hook shell | 311 / 311 passed |
+| Alpine 3.24 container, BusyBox 1.37 | 255 / 255 passed (no git, svn or node in the image) |
 
 A case that needs something the system lacks is skipped: symlinks and file modes on Windows, junctions
 and network paths elsewhere.
@@ -509,9 +510,10 @@ dash, 10 with zsh as the hook shell and 17 in Windows PowerShell.
 
 These findings are open. They are older than both reviews, and each needs a decision before a fix:
 
-- **A file replaced by an older one.** The bridge compares file times with its stamp, not with the
-  copy. A file put in place with an older time (`cp -p`, a Windows copy, `tar`, `rsync -a`) is not
-  copied until something else in the skill changes.
+- **A file replaced by an older one.** The bridge compared file times with its stamp, not with the
+  copy. A file put in place with an older time (`cp -p`, a Windows copy, `tar`, `rsync -a`) was not
+  copied until something else in the skill changed. Fixed on 13 December 2026: see "A change to a
+  supporting file alone".
 - **A skill renamed in letter case only**, where the file system ignores case: the shell script
   reports a conflict and deletes the copy first; the PowerShell twin keeps the old name.
 - **Waiting for a lock.** Each try starts three programs. On a slow Windows machine the wait takes
@@ -820,7 +822,9 @@ and deletes it once the skill is gone. The "repair" tests pass unchanged.
 ### A time ahead of the clock (26 November 2026)
 
 The work on "Who owns a copy" turned up one more defect. It is older than that work, and it got a
-change of its own.
+change of its own. Since 13 December 2026 the bridge compares content instead of times (see "A
+change to a supporting file alone"): the records, the `now` file and the limits below are gone,
+and section 40 still holds.
 
 | Finding | Fix |
 |---|---|
@@ -867,6 +871,57 @@ change of its own.
   Against the scripts of before, 4 of the 9 checks fail in dash, with zsh as the hook shell, in
   BusyBox and in Windows PowerShell 5.1. A sync and a `clean` were killed after every line once
   more, and the two scripts were run on one checkout with such a skill.
+
+### A change to a supporting file alone (13 December 2026)
+
+A [comment on #31005](https://github.com/anthropics/claude-code/issues/31005#issuecomment-7663213297)
+warned that a sync which compares only `SKILL.md` keeps an old `references/checklist.md`. The bridge
+does not: both scripts look at every file and folder of a skill. A test of each kind of change to a
+supporting file found two defects all the same. Both came from file times, so the bridge stopped
+going by them.
+
+| Finding | Fix |
+|---|---|
+| PowerShell: a file deleted from a subfolder of a skill stayed in the copy, a file put there with an older time stayed out of it, and a file deleted from a subfolder of a copy was not restored, until a later hook happened to see it. The twin took each entry's time from the listing of its folder, and NTFS lists a subfolder with the time it had before a file in it was created or deleted. | Both scripts compare each skill with its copy by content, and read no time to find a change. |
+| Both: the open finding "A file replaced by an older one" (see the second review). A file written over in its place with an older time, as `cp -p`, unzip, robocopy, `Copy-Item` or a copy in Explorer leave it, waited for another change in its skill. | The same. |
+
+- **Content, not times.** Each hook compares every skill with its copy. The shell script runs one
+  `LC_ALL=C diff -rq .agents/skills .claude/skills` and reads from its lines, errors among them,
+  which copies differ. The PowerShell twin walks both folders and compares lengths, then SHA-256
+  digests. A copy that differs in anything, or whose `.gitignore` is not the one the bridge wrote,
+  is copied again, whole. A file that cannot be read differs: a program may hold it open. A link
+  to nowhere in a skill counts for nothing, as before. Its folder's time used to bring it to light
+  once, when the copy was made again; now each session start names it until it is gone.
+- **BusyBox.** Its `diff` (1.37) says nothing of a folder that only one side has, not even with
+  `-N`, which in turn takes an empty file for a missing one. Where BusyBox is installed, the shell
+  script therefore also compares the names of both trees, which costs milliseconds on Linux. In
+  Git Bash the same walk took 1.7 s per hook, and Git Bash has no BusyBox.
+- **No stored digests.** The copy itself is the record of what was copied, so nothing new is kept.
+  A Merkle tree lets one side prove its content to another without the files; here both sides lie
+  on one disk, and comparing them is simpler. `diff -r` is in POSIX, `sha256sum` is not and is
+  missing on macOS.
+- **What went.** In the shell script `src_changed`, `copy_changed`, `newest`, `note_ahead` and
+  `old_news`, in the twin their counterparts, and with them the `ahead.<name>` records and the
+  `now` file. A sync deletes the ones that a kit of before left. The stamp and the manifest stay:
+  they tell a finished sync from an unfinished one. The signs of "Who owns a copy" still read file
+  times and read-only marks. They decide whose a folder is, not whether it changed.
+- **Cost.** A hook with nothing to do starts one program now, `diff`, where it started none.
+  Measured with 20 skills of 25 files on the slow Windows machine, per idle session hook: Git Bash
+  0.75 to 0.80 s against 1.35 to 1.47 s before, as the one `diff` costs less than the shell's walk
+  over every file time; the PowerShell twin 2.7 to 2.8 s against 2.2 to 2.3 s, as it reads every
+  file of a skill and of its copy. In WSL the `diff` takes about 5 ms. Without `diff`, the shell
+  script copies every skill at every hook, and says so once per session.
+- **Tests.** Section 41 changes only supporting files, each change in a skill of its own: it
+  edits, deletes and adds them, also two folders down, puts an older file of the same length in
+  the place of one, adds a folder and an empty file, deletes one from a subfolder of a copy, and
+  cuts the last line from a copy's `.gitignore`. The first hook after each change must copy it,
+  and the next hook must find nothing to do. Section 2 and every check that a hook has settled
+  allow one `diff` and no other program, and the guard none. Against the scripts of before, 1 of
+  the 13 checks fails for the shell script, the older file in its place, and 4 for the PowerShell
+  twin in Windows PowerShell 5.1. The two scripts also took turns on one checkout with such
+  changes, and neither redid the other's work. Copies that the kit of before made, a record of a
+  time ahead of the clock among its records, are current for the new kit, and its first sync
+  drops that record.
 
 ### Adoption flows
 
